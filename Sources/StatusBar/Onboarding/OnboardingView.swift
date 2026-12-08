@@ -306,7 +306,6 @@ private struct MenuBarSetupPage: View {
     }
 
     private func openControlCenterSettings() {
-        // swiftlint:disable:next force_unwrapping
         let url = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!
         NSWorkspace.shared.open(url)
     }
