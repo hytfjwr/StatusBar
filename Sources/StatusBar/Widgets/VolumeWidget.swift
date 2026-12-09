@@ -189,7 +189,8 @@ private struct VolumePopupContent: View {
     let onVolumeChange: (Int) -> Void
     let onMuteToggle: () -> Void
 
-    @State private var sliderValue: Double
+    @State
+    private var sliderValue: Double
 
     init(volume: Int, muted: Bool, onVolumeChange: @escaping (Int) -> Void, onMuteToggle: @escaping () -> Void) {
         self.volume = volume

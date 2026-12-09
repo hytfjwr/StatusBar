@@ -419,12 +419,18 @@ struct CalendarPopupContent: View {
     let calendarService: CalendarService
     let nextEvent: CalendarEvent?
 
-    @State private var displayedMonth = Date()
-    @State private var selectedDate = Date()
-    @State private var monthEvents: [CalendarEvent] = []
-    @State private var events: [CalendarEvent] = []
-    @State private var datesWithEvents: Set<DateComponents> = []
-    @State private var isLoading = true
+    @State
+    private var displayedMonth = Date()
+    @State
+    private var selectedDate = Date()
+    @State
+    private var monthEvents: [CalendarEvent] = []
+    @State
+    private var events: [CalendarEvent] = []
+    @State
+    private var datesWithEvents: Set<DateComponents> = []
+    @State
+    private var isLoading = true
 
     private let calendar = Calendar.current
     private let dayOfWeekSymbols = Calendar.current.veryShortWeekdaySymbols

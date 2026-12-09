@@ -70,7 +70,8 @@ final class AppleMenuWidget: StatusBarWidget {
 struct AppleMenuPopupContent: View {
     let dismiss: () -> Void
 
-    @State private var confirmAction: SystemAction?
+    @State
+    private var confirmAction: SystemAction?
     private let updateService = AppUpdateService.shared
 
     private enum SystemAction: String, Identifiable {

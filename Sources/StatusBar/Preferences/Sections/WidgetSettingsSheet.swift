@@ -6,7 +6,8 @@ import SwiftUI
 struct WidgetSettingsSheet: View {
     let widgetID: String
     private let sheetSize: CGSize
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss)
+    private var dismiss
 
     private static let defaultSize = CGSize(width: 360, height: 240)
     private static let minSize = CGSize(width: 280, height: 180)
@@ -59,7 +60,8 @@ struct WidgetSettingsSheet: View {
 // MARK: - TimeWidgetSettings
 
 struct TimeWidgetSettings: View {
-    @State private var format: String
+    @State
+    private var format: String
 
     init() {
         _format = State(initialValue: TimeSettings.shared.format)
@@ -89,11 +91,16 @@ struct TimeWidgetSettings: View {
 // MARK: - DateWidgetSettings
 
 struct DateWidgetSettings: View {
-    @State private var format: String
-    @State private var showNextEventOnBar: Bool
-    @State private var showNextEventInPopup: Bool
-    @State private var notifyNextEvent: Bool
-    @State private var notifyMinutesBefore: [Int]
+    @State
+    private var format: String
+    @State
+    private var showNextEventOnBar: Bool
+    @State
+    private var showNextEventInPopup: Bool
+    @State
+    private var notifyNextEvent: Bool
+    @State
+    private var notifyMinutesBefore: [Int]
 
     init() {
         _format = State(initialValue: DateSettings.shared.format)
@@ -174,8 +181,10 @@ struct DateWidgetSettings: View {
 // MARK: - EventNotifyMinutesEditor
 
 private struct EventNotifyMinutesEditor: View {
-    @Binding var minutes: [Int]
-    @State private var drafts: [Int: String] = [:]
+    @Binding
+    var minutes: [Int]
+    @State
+    private var drafts: [Int: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -255,7 +264,8 @@ private struct EventNotifyMinutesEditor: View {
 // MARK: - BluetoothWidgetSettings
 
 struct BluetoothWidgetSettings: View {
-    @Bindable private var prefs = PreferencesModel.shared
+    @Bindable
+    private var prefs = PreferencesModel.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -282,8 +292,10 @@ struct BluetoothWidgetSettings: View {
 // MARK: - BatteryWidgetSettings
 
 struct BatteryWidgetSettings: View {
-    @State private var showPercentage: Bool
-    @Bindable private var prefs = PreferencesModel.shared
+    @State
+    private var showPercentage: Bool
+    @Bindable
+    private var prefs = PreferencesModel.shared
 
     init() {
         _showPercentage = State(initialValue: BatterySettings.shared.showPercentage)
@@ -316,7 +328,8 @@ struct BatteryWidgetSettings: View {
 
 struct IntervalSettings: View {
     let title: String
-    @State private var interval: Double
+    @State
+    private var interval: Double
     let onIntervalChange: (Double) -> Void
 
     init(title: String, interval: Double, onChange: @escaping (Double) -> Void) {
@@ -360,7 +373,8 @@ struct NetworkWidgetSettings: View {
 // MARK: - CPUGraphWidgetSettings
 
 struct CPUGraphWidgetSettings: View {
-    @Bindable private var prefs = PreferencesModel.shared
+    @Bindable
+    private var prefs = PreferencesModel.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -389,7 +403,8 @@ struct CPUGraphWidgetSettings: View {
 // MARK: - MemoryGraphWidgetSettings
 
 struct MemoryGraphWidgetSettings: View {
-    @Bindable private var prefs = PreferencesModel.shared
+    @Bindable
+    private var prefs = PreferencesModel.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -418,8 +433,10 @@ struct MemoryGraphWidgetSettings: View {
 // MARK: - GraphWidgetSettingsContent
 
 struct GraphWidgetSettingsContent: View {
-    @State private var displayMode: GraphDisplayMode
-    @State private var thresholds: [ThresholdEntry]
+    @State
+    private var displayMode: GraphDisplayMode
+    @State
+    private var thresholds: [ThresholdEntry]
     private let initialInterval: Double
 
     let onModeChange: (GraphDisplayMode) -> Void
@@ -481,8 +498,10 @@ struct GraphWidgetSettingsContent: View {
 // MARK: - ToastAlertSection
 
 private struct ToastAlertSection: View {
-    @Binding var enabled: Bool
-    @Binding var threshold: Double
+    @Binding
+    var enabled: Bool
+    @Binding
+    var threshold: Double
     let thresholdRange: ClosedRange<Double>
     let thresholdLabel: String
     var sustainedDuration: Binding<Double>?
@@ -521,7 +540,8 @@ private struct ToastAlertSection: View {
 // MARK: - ThresholdEditorSection
 
 private struct ThresholdEditorSection: View {
-    @Binding var thresholds: [ThresholdEntry]
+    @Binding
+    var thresholds: [ThresholdEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -564,8 +584,10 @@ private struct ThresholdEditorSection: View {
 // MARK: - ThresholdRow
 
 private struct ThresholdRow: View {
-    @State private var percentage: Double
-    @State private var selectedColor: Color
+    @State
+    private var percentage: Double
+    @State
+    private var selectedColor: Color
     let onUpdate: (ThresholdEntry) -> Void
     let onDelete: () -> Void
 

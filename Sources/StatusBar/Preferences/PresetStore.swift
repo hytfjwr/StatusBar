@@ -185,9 +185,9 @@ struct PresetSnapshot: Codable {
     }
 }
 
+@MainActor
 extension PresetSnapshot {
     /// Capture current live state from PreferencesModel + WidgetRegistry + WidgetConfigRegistry.
-    @MainActor
     static func captureCurrentState() -> PresetSnapshot {
         PreferencesModel.shared.snapshot(
             layout: WidgetRegistry.shared.layout,

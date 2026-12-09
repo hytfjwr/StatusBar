@@ -14,7 +14,8 @@ struct UpdateSheet: View {
     private let updateService = AppUpdateService.shared
     private let changelogService = ChangelogService.shared
 
-    @State private var showLog = false
+    @State
+    private var showLog = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

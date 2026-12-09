@@ -43,10 +43,7 @@ private enum DisplayServicesBindings {
         guard let handle = dlopen(
             "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
             RTLD_LAZY
-        ) else {
-            return nil
-        }
-        guard let sym = dlsym(handle, symbol) else {
+        ), let sym = dlsym(handle, symbol) else {
             return nil
         }
         return unsafeBitCast(sym, to: T.self)

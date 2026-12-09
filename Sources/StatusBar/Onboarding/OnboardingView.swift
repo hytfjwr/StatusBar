@@ -6,7 +6,8 @@ import SwiftUI
 struct OnboardingView: View {
     let onDismiss: () -> Void
 
-    @State private var page: OnboardingPage = .welcome
+    @State
+    private var page: OnboardingPage = .welcome
 
     var body: some View {
         VStack(spacing: 0) {

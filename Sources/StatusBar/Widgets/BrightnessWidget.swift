@@ -268,7 +268,8 @@ final class BrightnessWidget: StatusBarWidget, EventEmitting {
 private struct BrightnessBarBody: View {
     let displays: [ManagedDisplay]
     let onTap: () -> Void
-    @Environment(\.screenIndex) private var screenIndex
+    @Environment(\.screenIndex)
+    private var screenIndex
 
     var body: some View {
         if let display = currentDisplay {
@@ -347,8 +348,10 @@ private struct BrightnessDisplayRow: View {
     let display: ManagedDisplay
     let onChange: (Float) -> Void
 
-    @State private var sliderValue: Double
-    @State private var isEditing: Bool = false
+    @State
+    private var sliderValue: Double
+    @State
+    private var isEditing: Bool = false
 
     init(display: ManagedDisplay, onChange: @escaping (Float) -> Void) {
         self.display = display
