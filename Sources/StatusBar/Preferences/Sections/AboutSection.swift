@@ -3,8 +3,10 @@ import StatusBarKit
 import SwiftUI
 
 struct AboutSection: View {
-    @State private var showingResetConfirm = false
-    @State private var showingUpdateSheet = false
+    @State
+    private var showingResetConfirm = false
+    @State
+    private var showingUpdateSheet = false
     private let updateService = AppUpdateService.shared
 
     private var appVersion: String {

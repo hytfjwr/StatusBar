@@ -81,11 +81,7 @@ final class InputSourceService {
             }
             return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
         }
-        guard !selectable.isEmpty else {
-            return
-        }
-
-        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+        guard !selectable.isEmpty, let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
             return
         }
         let currentID = sourceID(current)

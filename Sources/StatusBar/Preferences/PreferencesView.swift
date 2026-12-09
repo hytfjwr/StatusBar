@@ -4,8 +4,10 @@ import SwiftUI
 // MARK: - PreferencesView
 
 struct PreferencesView: View {
-    @Bindable var model: PreferencesModel
-    @State private var selectedSection: PreferencesSection = .general
+    @Bindable
+    var model: PreferencesModel
+    @State
+    private var selectedSection: PreferencesSection = .general
     private let updateService = AppUpdateService.shared
 
     var body: some View {
@@ -135,7 +137,8 @@ struct SectionHeader: View {
 
 struct SliderRow: View {
     let label: String
-    @Binding var value: CGFloat
+    @Binding
+    var value: CGFloat
     let range: ClosedRange<CGFloat>
     let step: CGFloat
     let unit: String
@@ -164,7 +167,8 @@ struct SliderRow: View {
 
 struct DoubleSliderRow: View {
     let label: String
-    @Binding var value: Double
+    @Binding
+    var value: Double
     let range: ClosedRange<Double>
     let step: Double
     let unit: String
@@ -209,7 +213,8 @@ struct DoubleSliderRow: View {
 
 struct ToggleRow: View {
     let label: String
-    @Binding var value: Bool
+    @Binding
+    var value: Bool
 
     var body: some View {
         HStack {
@@ -226,7 +231,8 @@ struct ToggleRow: View {
 
 struct OpacityRow: View {
     let label: String
-    @Binding var value: Double
+    @Binding
+    var value: Double
     let range: ClosedRange<Double>
 
     var body: some View {
@@ -245,9 +251,11 @@ struct OpacityRow: View {
 
 struct ColorHexRow: View {
     let label: String
-    @Binding var hex: UInt32
+    @Binding
+    var hex: UInt32
 
-    @State private var selectedColor: Color
+    @State
+    private var selectedColor: Color
 
     init(label: String, hex: Binding<UInt32>) {
         self.label = label

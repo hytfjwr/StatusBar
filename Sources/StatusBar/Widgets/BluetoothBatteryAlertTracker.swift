@@ -52,16 +52,14 @@ struct BluetoothBatteryAlertTracker {
                         alerts.append(alert)
                     }
                 }
-            } else if let battery = device.batteryLevel {
-                if let alert = record(
-                    device: device,
-                    component: nil,
-                    percent: battery,
-                    threshold: threshold,
-                    tracked: &stillTrackable
-                ) {
-                    alerts.append(alert)
-                }
+            } else if let battery = device.batteryLevel, let alert = record(
+                device: device,
+                component: nil,
+                percent: battery,
+                threshold: threshold,
+                tracked: &stillTrackable
+            ) {
+                alerts.append(alert)
             }
         }
 

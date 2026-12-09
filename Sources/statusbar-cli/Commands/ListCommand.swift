@@ -7,7 +7,8 @@ struct ListCommand: ParsableCommand {
         abstract: "List all widgets"
     )
 
-    @OptionGroup var options: GlobalOptions
+    @OptionGroup
+    var options: GlobalOptions
 
     func run() throws {
         let payload = try IPCClient.send(.list)

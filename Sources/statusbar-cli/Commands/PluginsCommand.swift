@@ -45,7 +45,8 @@ struct PluginsListCommand: ParsableCommand {
         abstract: "List plugin manifest entries with their lock state"
     )
 
-    @OptionGroup var options: GlobalOptions
+    @OptionGroup
+    var options: GlobalOptions
 
     func run() throws {
         let payload = try IPCClient.send(.pluginsList)
@@ -96,7 +97,8 @@ struct PluginsInstallCommand: ParsableCommand {
     @Option(name: .long, help: "Release tag to install (defaults to the latest GitHub release)")
     var version: String?
 
-    @OptionGroup var options: GlobalOptions
+    @OptionGroup
+    var options: GlobalOptions
 
     func run() throws {
         let normalizedSource: String

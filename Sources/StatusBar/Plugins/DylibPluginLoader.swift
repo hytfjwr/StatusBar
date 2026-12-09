@@ -412,14 +412,9 @@ final class DylibPluginLoader {
 
     private func validateCompatibility(_ manifest: DylibPluginManifest) throws {
         guard let pluginVersion = SemanticVersion(manifest.statusBarKitVersion),
-              let hostVersion = SemanticVersion(statusBarKitVersion)
+              let hostVersion = SemanticVersion(statusBarKitVersion),
+              hostVersion.isCompatible(with: pluginVersion)
         else {
-            throw PluginLoadError.incompatibleStatusBarKitVersion(
-                required: manifest.statusBarKitVersion,
-                current: statusBarKitVersion
-            )
-        }
-        guard hostVersion.isCompatible(with: pluginVersion) else {
             throw PluginLoadError.incompatibleStatusBarKitVersion(
                 required: manifest.statusBarKitVersion,
                 current: statusBarKitVersion

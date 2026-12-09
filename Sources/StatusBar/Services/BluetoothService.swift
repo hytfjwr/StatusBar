@@ -256,11 +256,9 @@ final class BluetoothService: NSObject, @unchecked Sendable, CBCentralManagerDel
             let caseLevel = Self.int(props["BatteryPercentCase"])
             let combined = Self.int(props["BatteryPercentCombined"]) ?? Self.int(props["BatteryPercent"])
 
-            guard left != nil || right != nil || caseLevel != nil || combined != nil else {
-                continue
-            }
-
-            guard let addr = (props["DeviceAddress"] as? String) ?? (props["SerialNumber"] as? String) else {
+            guard left != nil || right != nil || caseLevel != nil || combined != nil,
+                  let addr = (props["DeviceAddress"] as? String) ?? (props["SerialNumber"] as? String)
+            else {
                 continue
             }
 

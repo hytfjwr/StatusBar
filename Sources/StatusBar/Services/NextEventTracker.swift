@@ -92,10 +92,7 @@ final class NextEventTracker {
 
         midnightTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else {
-                return
-            }
-            guard let self, let service = calendarService else {
+            guard !Task.isCancelled, let self, let service = calendarService else {
                 return
             }
             midnightTask = nil
@@ -124,10 +121,7 @@ final class NextEventTracker {
         storeChangeTask?.cancel()
         storeChangeTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(0.5))
-            guard !Task.isCancelled else {
-                return
-            }
-            guard let self, let service = calendarService else {
+            guard !Task.isCancelled, let self, let service = calendarService else {
                 return
             }
             todayEvents = await service.fetchTodayEvents()

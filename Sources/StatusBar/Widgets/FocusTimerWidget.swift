@@ -307,8 +307,10 @@ struct FocusTimerPopupContent: View {
     let showCustomSlider: Bool
     let customMinutes: Double
 
-    @State private var rippleTrigger = 0
-    @State private var sliderValue: Double
+    @State
+    private var rippleTrigger = 0
+    @State
+    private var sliderValue: Double
 
     init(widget: FocusTimerWidget, showCustomSlider: Bool, customMinutes: Double) {
         self.widget = widget

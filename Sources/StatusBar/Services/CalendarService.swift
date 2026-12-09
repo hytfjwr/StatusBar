@@ -139,7 +139,8 @@ struct CalendarEvent: Identifiable {
         return "\(start) – \(end)"
     }
 
-    @MainActor var swiftUIColor: Color {
+    @MainActor
+    var swiftUIColor: Color {
         if let nsColor = calendarColor {
             return Color(nsColor: nsColor)
         }
