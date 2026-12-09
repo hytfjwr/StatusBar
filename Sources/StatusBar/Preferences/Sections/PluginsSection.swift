@@ -12,18 +12,30 @@ private struct DevPluginInfo: Identifiable {
 // MARK: - PluginsSection
 
 struct PluginsSection: View {
-    @State private var githubURL: String = ""
-    @State private var isInstalling = false
-    @State private var installError: String?
-    @State private var installSuccess: String?
-    @State private var needsRestart = false
-    @State private var isCheckingUpdates = false
-    @State private var availableUpdates: [GitHubPluginInstaller.UpdateInfo] = []
-    @State private var isSyncing = false
-    @State private var syncSummary: String?
-    @State private var devPath: String = ""
-    @State private var devPlugins: [DevPluginInfo] = []
-    @State private var devError: String?
+    @State
+    private var githubURL: String = ""
+    @State
+    private var isInstalling = false
+    @State
+    private var installError: String?
+    @State
+    private var installSuccess: String?
+    @State
+    private var needsRestart = false
+    @State
+    private var isCheckingUpdates = false
+    @State
+    private var availableUpdates: [GitHubPluginInstaller.UpdateInfo] = []
+    @State
+    private var isSyncing = false
+    @State
+    private var syncSummary: String?
+    @State
+    private var devPath: String = ""
+    @State
+    private var devPlugins: [DevPluginInfo] = []
+    @State
+    private var devError: String?
 
     var store: PluginStore = .shared
     var manager: PluginsManager = .shared

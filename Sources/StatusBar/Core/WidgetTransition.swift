@@ -4,9 +4,10 @@ extension Animation {
     static let widgetTransition: Animation = .spring(duration: 0.3, bounce: 0.15)
 }
 
+@MainActor
 extension AnyTransition {
     /// Slide + fade: width expands from zero on the leading edge, opacity 0→1.
-    @MainActor static let widgetAppear: AnyTransition = .modifier(
+    static let widgetAppear: AnyTransition = .modifier(
         active: WidgetInsertModifier(progress: 0),
         identity: WidgetInsertModifier(progress: 1)
     )

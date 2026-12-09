@@ -7,7 +7,8 @@ struct GetCommand: ParsableCommand {
         abstract: "Get widget details"
     )
 
-    @OptionGroup var options: GlobalOptions
+    @OptionGroup
+    var options: GlobalOptions
 
     @Argument(help: "Widget ID (e.g. battery, cpu-graph)")
     var widget: String

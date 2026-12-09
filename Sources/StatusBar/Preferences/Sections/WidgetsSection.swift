@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 
 struct WidgetsSection: View {
     let registry: WidgetRegistry
-    @State private var settingsTarget: WidgetIDWrapper?
+    @State
+    private var settingsTarget: WidgetIDWrapper?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -50,7 +51,8 @@ private struct SectionGroup: View {
     let color: Color
     let registry: WidgetRegistry
     let onOpenSettings: (String) -> Void
-    @State private var isTargeted = false
+    @State
+    private var isTargeted = false
 
     private var entries: [WidgetLayoutEntry] {
         registry.entries(for: position)
@@ -124,10 +126,7 @@ private struct SectionGroup: View {
                 .strokeBorder(.quaternary, lineWidth: isTargeted ? 0 : 1)
         )
         .dropDestination(for: String.self) { items, _ in
-            guard let widgetID = items.first else {
-                return false
-            }
-            guard !entries.contains(where: { $0.id == widgetID }) else {
+            guard let widgetID = items.first, !entries.contains(where: { $0.id == widgetID }) else {
                 return false
             }
             registry.move(widgetID: widgetID, to: position)

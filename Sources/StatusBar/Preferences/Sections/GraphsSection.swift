@@ -2,7 +2,8 @@ import StatusBarKit
 import SwiftUI
 
 struct GraphsSection: View {
-    @Bindable var model: PreferencesModel
+    @Bindable
+    var model: PreferencesModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

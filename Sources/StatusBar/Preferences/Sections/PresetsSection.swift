@@ -6,14 +6,22 @@ import UniformTypeIdentifiers
 
 struct PresetsSection: View {
     private let store = PresetStore.shared
-    @State private var selectedPresetID: UUID? = PresetStore.builtInPresets[0].id
-    @State private var showingSaveAlert = false
-    @State private var newPresetName = ""
-    @State private var showingApplyConfirm = false
-    @State private var pendingApply: Preset?
-    @State private var showingImporter = false
-    @State private var exportingData: Data?
-    @State private var exportFilename = "preset.json"
+    @State
+    private var selectedPresetID: UUID? = PresetStore.builtInPresets[0].id
+    @State
+    private var showingSaveAlert = false
+    @State
+    private var newPresetName = ""
+    @State
+    private var showingApplyConfirm = false
+    @State
+    private var pendingApply: Preset?
+    @State
+    private var showingImporter = false
+    @State
+    private var exportingData: Data?
+    @State
+    private var exportFilename = "preset.json"
 
     private var selectedPreset: Preset? {
         store.allPresets.first { $0.id == selectedPresetID }

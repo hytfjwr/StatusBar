@@ -389,10 +389,8 @@ final class GitHubPluginInstaller {
             if cleaned.hasPrefix("/") {
                 cleaned = String(cleaned.dropFirst())
             }
-        } else {
-            if cleaned.hasPrefix("github.com/") {
-                cleaned = String(cleaned.dropFirst("github.com/".count))
-            }
+        } else if cleaned.hasPrefix("github.com/") {
+            cleaned = String(cleaned.dropFirst("github.com/".count))
         }
 
         if cleaned.hasSuffix(".git") {

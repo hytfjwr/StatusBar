@@ -1,7 +1,7 @@
 import StatusBarKit
 
+@MainActor
 extension WidgetInfoDTO {
-    @MainActor
     static func make(from entry: WidgetLayoutEntry, settings: [String: ConfigValue]) -> WidgetInfoDTO {
         WidgetInfoDTO(
             id: entry.id,
