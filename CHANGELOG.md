@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-11
+
+- fix: update StatusBarKit to 1.10.2 to fix popup shadows on macOS 27 (#149)
+- chore(deps): bump github.com/jpsim/yams from 6.2.2 to 6.3.0 (#148)
+- chore(deps): bump github.com/simplydanny/swiftlintplugins from 0.63.2 to 0.65.1 (#145)
+- chore(deps): bump github.com/hytfjwr/statusbarkit from 1.10.0 to 1.10.1 (#147)
+
 ## [0.20.0] - 2026-09-08
 
 - feat: follow the system appearance with a cross-fade (#144)
