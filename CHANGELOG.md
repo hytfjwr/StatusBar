@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-11
+
+- fix: confirm the installed version before reporting an update complete (#152)
+- fix: check for updates against the tap on GitHub instead of local brew (#151)
+
 ## [0.20.1] - 2026-12-11
 
 - fix: update StatusBarKit to 1.10.2 to fix popup shadows on macOS 27 (#149)
