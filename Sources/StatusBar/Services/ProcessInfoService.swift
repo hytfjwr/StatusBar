@@ -22,9 +22,8 @@ enum ProcessInfoService {
     }
 
     /// Runs `ps` and returns the top rows sorted by the given key. Returns `[]` on failure.
-    /// The list is capped with `head`: ShellCommand drains stdout only after the child
-    /// exits, so an uncapped full process list (>64KB) fills the pipe buffer and
-    /// deadlocks until the timeout kills the child.
+    /// `ps` already sorts by the key and the popups show only the top few rows
+    /// (`topByCPU` / `topByMemory`), so `head` trims the list before parsing.
     static func sample(sortedBy key: SortKey) async -> [ProcessSample] {
         let sortFlag = key == .cpu ? "-r" : "-m"
         let command = "ps -Aeo pid=,pcpu=,rss=,comm= \(sortFlag) | head -n 40"
