@@ -59,18 +59,36 @@ final class AppUpdateService {
     nonisolated private static let githubOwner = "hytfjwr"
     nonisolated private static let githubRepo = "StatusBar"
 
+    /// The cask definition `brew upgrade` installs from, read straight from GitHub.
+    /// Reading it remotely keeps the check independent of the local tap clone,
+    /// which goes stale whenever `brew update` cannot run (for example while
+    /// another process holds Homebrew's update lock).
+    nonisolated private static let caskURLString =
+        "https://raw.githubusercontent.com/\(githubOwner)/homebrew-tap/HEAD/Casks/\(brewCask).rb"
+
     private static let lastCheckKey = "appUpdate.lastCheckTimestamp"
     private static let skippedVersionKey = "appUpdate.skippedVersion"
 
     /// Minimum interval between automatic checks (1 hour).
     private static let autoCheckInterval: TimeInterval = 3_600
 
-    private init() {
-        let ts = UserDefaults.standard.double(forKey: Self.lastCheckKey)
+    private let source: Source
+    private let currentVersion: String
+    private let defaults: UserDefaults
+
+    init(
+        source: Source = .live,
+        currentVersion: String = AppUpdateService.appVersion,
+        defaults: UserDefaults = .standard
+    ) {
+        self.source = source
+        self.currentVersion = currentVersion
+        self.defaults = defaults
+        let ts = defaults.double(forKey: Self.lastCheckKey)
         if ts > 0 {
             lastCheckDate = Date(timeIntervalSince1970: ts)
         }
-        skippedVersion = UserDefaults.standard.string(forKey: Self.skippedVersionKey)
+        skippedVersion = defaults.string(forKey: Self.skippedVersionKey)
     }
 
     /// True when an update is available *and* the user has not skipped that exact version.
@@ -90,41 +108,33 @@ final class AppUpdateService {
         releaseInfo = nil
 
         do {
-            let latestVersion = try await fetchBrewLatestVersion()
-            let currentVersion = Self.appVersion
+            let latestVersion = try await source.latestVersion()
 
             recordCheck()
 
-            let isNewer: Bool = if let latest = SemanticVersion(latestVersion),
-                                   let current = SemanticVersion(currentVersion)
-            {
-                latest > current
-            } else {
-                latestVersion != currentVersion
-            }
-
-            if isNewer {
+            if Self.isNewer(latestVersion, than: currentVersion) {
                 state = .available(version: latestVersion)
-                releaseInfo = await fetchReleaseInfo(version: latestVersion)
+                releaseInfo = await source.releaseInfo(latestVersion)
             } else {
                 state = .upToDate
             }
         } catch {
+            // Never fall back to "Up to date": without the latest version we cannot know.
             logger.warning("Update check failed: \(error.localizedDescription)")
-            state = .error(error.localizedDescription)
+            state = .error("Couldn't check for updates: \(error.localizedDescription)")
         }
     }
 
     /// Suppress update prompts for this exact version until a newer one ships.
     func skip(version: String) {
         skippedVersion = version
-        UserDefaults.standard.set(version, forKey: Self.skippedVersionKey)
+        defaults.set(version, forKey: Self.skippedVersionKey)
     }
 
     /// Clear any previously skipped version (used for testing / manual reset).
     func clearSkipped() {
         skippedVersion = nil
-        UserDefaults.standard.removeObject(forKey: Self.skippedVersionKey)
+        defaults.removeObject(forKey: Self.skippedVersionKey)
     }
 
     /// Auto-check on launch if enough time has passed.
@@ -272,6 +282,22 @@ final class AppUpdateService {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     }
 
+    nonisolated static func isNewer(_ latest: String, than current: String) -> Bool {
+        if let latestVersion = SemanticVersion(latest), let currentVersion = SemanticVersion(current) {
+            return latestVersion > currentVersion
+        }
+        return latest != current
+    }
+
+    /// Extracts the `version "x.y.z"` stanza from a Homebrew cask definition.
+    nonisolated static func parseCaskVersion(_ caskSource: String) -> String? {
+        let pattern = /^\s*version\s+"([^"]+)"/.anchorsMatchLineEndings()
+        guard let match = caskSource.firstMatch(of: pattern) else {
+            return nil
+        }
+        return String(match.1)
+    }
+
     // MARK: - Private
 
     private func appendLog(_ text: String) {
@@ -281,10 +307,30 @@ final class AppUpdateService {
     private func recordCheck() {
         let now = Date()
         lastCheckDate = now
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
+        defaults.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
     }
 
-    nonisolated private func fetchReleaseInfo(version: String) async -> ReleaseInfo? {
+    nonisolated fileprivate static func fetchLatestCaskVersion() async throws -> String {
+        guard let url = URL(string: caskURLString) else {
+            throw UpdateError.versionNotFound
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw UpdateError.badResponse(http.statusCode)
+        }
+        guard let caskSource = String(bytes: data, encoding: .utf8),
+              let version = parseCaskVersion(caskSource)
+        else {
+            throw UpdateError.versionNotFound
+        }
+        return version
+    }
+
+    nonisolated fileprivate static func fetchReleaseInfo(version: String) async -> ReleaseInfo? {
         let tag = "v\(version)"
         let urlString = "https://api.github.com/repos/\(Self.githubOwner)/\(Self.githubRepo)/releases/tags/\(tag)"
         guard let url = URL(string: urlString) else {
@@ -358,65 +404,40 @@ final class AppUpdateService {
         updateProcess = nil
         return status
     }
-
-    nonisolated private func fetchBrewLatestVersion() async throws -> String {
-        // Update local tap data so we see newly published versions.
-        // Failures are ignored — the info check still works with cached data.
-        _ = try? await ShellCommand.run("brew", arguments: ["update", "--quiet"], timeout: 30)
-
-        let result = try await ShellCommand.runWithResult(
-            "brew", arguments: ["info", "--json=v2", "--cask", Self.brewCask], timeout: 10
-        )
-
-        if !result.stderr.isEmpty {
-            logger.warning("brew info stderr: \(result.stderr)")
-        }
-
-        guard result.exitCode == 0 else {
-            logger.error("brew info failed (exit \(result.exitCode)): \(result.stderr)")
-            throw UpdateError.brewFailed(result.stderr)
-        }
-
-        do {
-            let json = try JSONDecoder().decode(BrewInfoResponse.self, from: Data(result.stdout.utf8))
-            guard let cask = json.casks.first else {
-                throw UpdateError.caskNotFound
-            }
-            return cask.version
-        } catch {
-            logger.error("Failed to decode brew info JSON: \(error)\nRaw output: \(result.stdout.prefix(500))")
-            throw error
-        }
-    }
 }
 
 // MARK: AppUpdateService.UpdateError
 
 extension AppUpdateService {
     enum UpdateError: LocalizedError {
-        case caskNotFound
-        case brewFailed(String)
+        case badResponse(Int)
+        case versionNotFound
 
         var errorDescription: String? {
             switch self {
-            case .caskNotFound: "Homebrew cask not found"
-            case let .brewFailed(stderr): "Homebrew command failed: \(stderr)"
+            case let .badResponse(status): "GitHub returned HTTP \(status)"
+            case .versionNotFound: "the Homebrew cask has no version"
             }
         }
     }
 }
 
-// MARK: - BrewInfoResponse
+// MARK: AppUpdateService.Source
 
-private struct BrewInfoResponse: Decodable {
-    struct Cask: Decodable {
-        let version: String
+extension AppUpdateService {
+    /// Where the update check gets its data. Tests substitute their own.
+    struct Source: Sendable {
+        var latestVersion: @Sendable () async throws -> String
+        var releaseInfo: @Sendable (_ version: String) async -> ReleaseInfo?
+
+        static let live = Self(
+            latestVersion: { try await AppUpdateService.fetchLatestCaskVersion() },
+            releaseInfo: { await AppUpdateService.fetchReleaseInfo(version: $0) }
+        )
     }
-
-    let casks: [Cask]
 }
 
-// MARK: - AppUpdateService.ReleaseInfo
+// MARK: AppUpdateService.ReleaseInfo
 
 extension AppUpdateService {
     struct ReleaseInfo: Equatable {
