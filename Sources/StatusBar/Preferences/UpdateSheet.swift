@@ -5,8 +5,8 @@ import SwiftUI
 
 /// Single-pane software update sheet: shows release details and 3 actions
 /// (Skip / Later / Install and Relaunch), then transitions in-place to a
-/// progress view while `brew upgrade --cask` runs. On success the app
-/// relaunches itself automatically.
+/// progress view while `brew update` and `brew upgrade --cask` run. Once
+/// Homebrew reports the new version installed, the app relaunches itself.
 struct UpdateSheet: View {
     let version: String
     let onClose: () -> Void
@@ -85,7 +85,7 @@ struct UpdateSheet: View {
                     onClose()
                 }
                 Button("Install and Relaunch") {
-                    Task { await updateService.performUpdate() }
+                    Task { await updateService.performUpdate(to: version) }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
@@ -181,6 +181,7 @@ struct UpdateSheet: View {
                 Text(phase.label)
                     .font(.system(size: 13))
                     .foregroundStyle(phaseColor(phase))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -229,7 +230,9 @@ struct UpdateSheet: View {
     private func phaseIcon(_ phase: AppUpdateService.UpdatePhase) -> some View {
         switch phase {
         case .preparing,
-             .updating:
+             .refreshing,
+             .updating,
+             .verifying:
             ProgressView().controlSize(.small)
         case .complete:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -241,7 +244,9 @@ struct UpdateSheet: View {
     private func phaseColor(_ phase: AppUpdateService.UpdatePhase) -> Color {
         switch phase {
         case .preparing,
-             .updating: .secondary
+             .refreshing,
+             .updating,
+             .verifying: .secondary
         case .complete: .green
         case .failed: .red
         }

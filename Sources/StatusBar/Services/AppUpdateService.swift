@@ -22,14 +22,18 @@ final class AppUpdateService {
 
     enum UpdatePhase: Equatable {
         case preparing
+        case refreshing
         case updating
+        case verifying
         case complete
         case failed(String)
 
         var label: String {
             switch self {
             case .preparing: "Preparing…"
+            case .refreshing: "Updating Homebrew…"
             case .updating: "Updating via Homebrew…"
+            case .verifying: "Checking the installed version…"
             case .complete: "Update complete!"
             case let .failed(message): "Failed: \(message)"
             }
@@ -53,7 +57,7 @@ final class AppUpdateService {
     private(set) var updatePhase: UpdatePhase?
     private(set) var updateLog: String = ""
     private(set) var updateProgress: Double = 0
-    private var updateProcess: Process?
+    private var updateTask: Task<Void, Never>?
 
     nonisolated private static let brewCask = "statusbar"
     nonisolated private static let githubOwner = "hytfjwr"
@@ -73,15 +77,18 @@ final class AppUpdateService {
     private static let autoCheckInterval: TimeInterval = 3_600
 
     private let source: Source
+    private let homebrew: Homebrew
     private let currentVersion: String
     private let defaults: UserDefaults
 
     init(
         source: Source = .live,
+        homebrew: Homebrew = .live,
         currentVersion: String = AppUpdateService.appVersion,
         defaults: UserDefaults = .standard
     ) {
         self.source = source
+        self.homebrew = homebrew
         self.currentVersion = currentVersion
         self.defaults = defaults
         let ts = defaults.double(forKey: Self.lastCheckKey)
@@ -149,54 +156,25 @@ final class AppUpdateService {
 
     // MARK: - Update Execution
 
-    /// Perform the actual update via Homebrew.
-    func performUpdate() async {
-        updatePhase = .preparing
-        updateLog = ""
-        updateProgress = 0.1
-
-        guard let brewPath = Self.findBrewPath() else {
-            appendLog("Error: Homebrew not found.")
-            appendLog("Install from https://brew.sh or verify your installation.")
-            updatePhase = .failed("Homebrew not found")
-            return
-        }
-
-        appendLog("Found Homebrew at \(brewPath)")
-
-        updatePhase = .updating
-        updateProgress = 0.2
-
-        do {
-            appendLog("$ brew upgrade --cask \(Self.brewCask)")
-            let exitCode = try await runBrewUpgrade(brewPath: brewPath)
-
-            // Check if cancelled while awaiting
-            guard updatePhase != nil else {
-                return
-            }
-
-            if exitCode == 0 {
-                updateProgress = 1.0
-                appendLog("Update complete!")
-                updatePhase = .complete
-            } else {
-                appendLog("brew exited with code \(exitCode)")
-                updatePhase = .failed("brew exited with code \(exitCode)")
-            }
-        } catch {
-            guard updatePhase != nil else {
-                return
-            }
-            appendLog("Error: \(error.localizedDescription)")
-            updatePhase = .failed(error.localizedDescription)
-        }
+    /// Install `targetVersion` via Homebrew.
+    ///
+    /// Reports `.complete` only once Homebrew says `targetVersion` (or newer)
+    /// is installed. `brew upgrade` alone cannot be trusted for that: its
+    /// automatic `brew update` gives up without failing the upgrade when another
+    /// process holds Homebrew's update lock, and it is skipped entirely for 24
+    /// hours after any update. With a stale tap, `brew upgrade` installs nothing
+    /// and still exits 0.
+    func performUpdate(to targetVersion: String) async {
+        updateTask?.cancel()
+        let task = Task { await runUpdate(to: targetVersion) }
+        updateTask = task
+        await task.value
     }
 
-    /// Cancel the running update process.
+    /// Cancel the running update, stopping any `brew` process it started.
     func cancelUpdate() {
-        updateProcess?.terminate()
-        updateProcess = nil
+        updateTask?.cancel()
+        updateTask = nil
         updatePhase = nil
     }
 
@@ -205,6 +183,128 @@ final class AppUpdateService {
         updatePhase = nil
         updateLog = ""
         updateProgress = 0
+    }
+
+    private func runUpdate(to targetVersion: String) async {
+        updatePhase = .preparing
+        updateLog = ""
+        updateProgress = 0.1
+
+        guard let brewPath = homebrew.locate() else {
+            appendLog("Error: Homebrew not found.")
+            appendLog("Install from https://brew.sh or verify your installation.")
+            updatePhase = .failed("Homebrew not found")
+            return
+        }
+        appendLog("Found Homebrew at \(brewPath)")
+
+        do {
+            try await installUpdate(to: targetVersion, brewPath: brewPath)
+        } catch is CancellationError {
+            // cancelUpdate() already cleared the phase.
+        } catch {
+            guard !Task.isCancelled else {
+                return
+            }
+            fail(error.localizedDescription)
+        }
+    }
+
+    private func installUpdate(to targetVersion: String, brewPath: String) async throws {
+        // Refresh the tap ourselves so a failure is visible, instead of relying
+        // on the auto-update inside `brew upgrade`, which hides it.
+        updatePhase = .refreshing
+        updateProgress = 0.2
+        appendLog("$ brew update")
+        let update = try await runBrew(brewPath, ["update"])
+        let lockHeld = update.exitCode != 0 && Self.isUpdateLockHeld(update)
+        if lockHeld {
+            let message = "Another process holds Homebrew's update lock (\(Self.updateLockPath(brewPath: brewPath))), "
+                + "so the tap was not refreshed."
+            appendLog(message)
+            logger.warning("\(message, privacy: .public)")
+        } else if update.exitCode != 0 {
+            let message = "brew update exited with code \(update.exitCode); the tap may be out of date."
+            appendLog(message)
+            logger.warning("\(message, privacy: .public)")
+        }
+
+        updateProgress = 0.35
+        if let tapVersion = try await caskVersions(brewPath)?.tap, Self.isNewer(targetVersion, than: tapVersion) {
+            fail(Self.staleTapMessage(tapVersion: tapVersion, targetVersion: targetVersion, lockHeld: lockHeld))
+            return
+        }
+
+        updatePhase = .updating
+        updateProgress = 0.4
+        appendLog("$ brew upgrade --cask \(Self.brewCask)")
+        let upgrade = try await runBrew(brewPath, ["upgrade", "--cask", Self.brewCask])
+        guard upgrade.exitCode == 0 else {
+            fail("brew exited with code \(upgrade.exitCode)")
+            return
+        }
+
+        updatePhase = .verifying
+        updateProgress = 0.95
+        guard let versions = try await caskVersions(brewPath) else {
+            fail("Couldn't confirm that v\(targetVersion) was installed: brew info gave no version.")
+            return
+        }
+        guard let installed = versions.installed else {
+            fail("brew upgrade finished, but Homebrew lists \(Self.brewCask) as not installed.")
+            return
+        }
+        guard !Self.isNewer(targetVersion, than: installed) else {
+            fail(Self.notInstalledMessage(installed: installed, targetVersion: targetVersion, lockHeld: lockHeld))
+            return
+        }
+
+        updateProgress = 1.0
+        appendLog("Installed v\(installed).")
+        appendLog("Update complete!")
+        updatePhase = .complete
+    }
+
+    /// Runs `brew`, streaming its output into the log, and throws
+    /// `CancellationError` once the update has been cancelled.
+    private func runBrew(_ brewPath: String, _ arguments: [String], logOutput: Bool = true) async throws -> BrewOutput {
+        let output = try await homebrew.run(brewPath, arguments) { [weak self] text in
+            guard logOutput else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, !(updateTask?.isCancelled ?? true) else {
+                    return
+                }
+                updateLog += text
+                if updateProgress < 0.9 {
+                    updateProgress = min(updateProgress + 0.02, 0.9)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return output
+    }
+
+    /// Versions of the cask as the local tap and the Caskroom see them,
+    /// or `nil` (logged) when `brew info` gives no usable answer.
+    private func caskVersions(_ brewPath: String) async throws -> CaskVersions? {
+        let info = try await runBrew(brewPath, ["info", "--json=v2", "--cask", Self.brewCask], logOutput: false)
+        guard info.exitCode == 0, let versions = Self.parseCaskVersions(info.stdout) else {
+            appendLog("brew info exited with code \(info.exitCode) without a readable version.")
+            if !info.stderr.isEmpty {
+                appendLog(info.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return nil
+        }
+        appendLog("Homebrew tap lists v\(versions.tap); installed: \(versions.installed.map { "v\($0)" } ?? "none").")
+        return versions
+    }
+
+    private func fail(_ message: String) {
+        appendLog("Error: \(message)")
+        logger.error("Update failed: \(message, privacy: .public)")
+        updatePhase = .failed(message)
     }
 
     /// Relaunch the app after an update.
@@ -298,6 +398,48 @@ final class AppUpdateService {
         return String(match.1)
     }
 
+    /// True when `brew update` stopped because another process holds its lock.
+    nonisolated static func isUpdateLockHeld(_ output: BrewOutput) -> Bool {
+        (output.stderr + output.stdout).contains("Another `brew update` process is already running")
+    }
+
+    /// Path of the lock `brew update` takes: `<prefix>/var/homebrew/locks/update`
+    /// for brew installed at `<prefix>/bin/brew`.
+    nonisolated static func updateLockPath(brewPath: String) -> String {
+        let prefix = URL(fileURLWithPath: brewPath).deletingLastPathComponent().deletingLastPathComponent()
+        return prefix.appending(path: "var/homebrew/locks/update").path
+    }
+
+    nonisolated static func staleTapMessage(tapVersion: String, targetVersion: String, lockHeld: Bool) -> String {
+        let stale = "Homebrew's tap still lists v\(tapVersion), not v\(targetVersion)"
+        return lockHeld
+            ? "Another brew update is running, so \(stale). Try again after it finishes."
+            : "\(stale). Run \"brew update\" in Terminal, then try again."
+    }
+
+    nonisolated static func notInstalledMessage(installed: String, targetVersion: String, lockHeld: Bool) -> String {
+        let message = "brew upgrade finished, but v\(installed) is still installed, not v\(targetVersion)."
+        return lockHeld
+            ? message + " Another brew update held Homebrew's update lock; try again after it finishes."
+            : message
+    }
+
+    /// Reads the cask's versions from `brew info --json=v2 --cask` output.
+    nonisolated static func parseCaskVersions(_ json: String) -> CaskVersions? {
+        struct Info: Decodable {
+            struct Cask: Decodable {
+                let version: String
+                let installed: String?
+            }
+
+            let casks: [Cask]
+        }
+        guard let cask = try? JSONDecoder().decode(Info.self, from: Data(json.utf8)).casks.first else {
+            return nil
+        }
+        return CaskVersions(tap: cask.version, installed: cask.installed)
+    }
+
     // MARK: - Private
 
     private func appendLog(_ text: String) {
@@ -355,54 +497,6 @@ final class AppUpdateService {
             logger.warning("GitHub release fetch failed for \(tag): \(error.localizedDescription)")
             return nil
         }
-    }
-
-    private static func findBrewPath() -> String? {
-        let candidates = [
-            "/opt/homebrew/bin/brew", // Apple Silicon
-            "/usr/local/bin/brew", // Intel
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    private func runBrewUpgrade(brewPath: String) async throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: brewPath)
-        process.arguments = ["upgrade", "--cask", Self.brewCask]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        let fileHandle = pipe.fileHandleForReading
-
-        fileHandle.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let output = String(data: data, encoding: .utf8) {
-                Task { @MainActor [weak self] in
-                    self?.updateLog += output
-                    if let self, updateProgress < 0.9 {
-                        updateProgress = min(updateProgress + 0.02, 0.9)
-                    }
-                }
-            }
-        }
-
-        updateProcess = process
-        try process.run()
-
-        let status = await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
-            process.terminationHandler = { proc in
-                continuation.resume(returning: proc.terminationStatus)
-            }
-        }
-
-        updateProcess = nil
-        return status
     }
 }
 
