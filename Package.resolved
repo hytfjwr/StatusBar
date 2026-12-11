@@ -1,13 +1,13 @@
 {
-  "originHash" : "cfd1a758642522f5894e74e852bf6bb643ab1765672b41a5ac9a75194bcc5978",
+  "originHash" : "73f1be09a72030135da67b6f21cc00975d0be216410bbc3add88e6d0e3cd48d4",
   "pins" : [
     {
       "identity" : "statusbarkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/hytfjwr/StatusBarKit",
       "state" : {
-        "revision" : "fa1b1edf220c29bb434a641188a3f472c3edf26f",
-        "version" : "1.10.2"
+        "revision" : "6849844d54e84fc6475b64cb3374054c32967857",
+        "version" : "1.10.3"
       }
     },
     {
