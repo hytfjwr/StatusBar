@@ -1,10 +1,26 @@
-.PHONY: build clean run-dev run-app bundle test set-version package install-cli uninstall-cli setup lint format
+.PHONY: build release clean run-dev run-app bundle test set-version package install-cli uninstall-cli setup lint format format-check
 
 APP_NAME = StatusBar
 APP_BUNDLE = $(APP_NAME).app
 DEBUG_BUNDLE = .build/debug/$(APP_BUNDLE)
 CLI_NAME = sbar
 CLI_INSTALL_DIR = /opt/homebrew/bin
+
+# Code signing identity. "-" signs ad hoc. macOS keys privacy permissions to the
+# signature, so a stable identity (the self-signed release certificate, given by
+# name or SHA-1) keeps them across rebuilds and updates; ad hoc signing does not.
+SIGN_IDENTITY ?= -
+
+# $(call assemble_bundle,<bundle path>,<build dir>): copy the products into a
+# bundle and sign it.
+define assemble_bundle
+	rm -rf $(1)
+	mkdir -p $(1)/Contents/MacOS $(1)/Contents/Frameworks $(1)/Contents/Resources
+	cp $(2)/$(APP_NAME) $(2)/$(CLI_NAME) $(1)/Contents/MacOS/
+	cp $(2)/libStatusBarKit.dylib $(1)/Contents/Frameworks/
+	cp Resources/Info.plist $(1)/Contents/
+	codesign --force --deep --entitlements StatusBar.entitlements -s "$(SIGN_IDENTITY)" $(1)
+endef
 
 build:
 	swift build
@@ -21,16 +37,7 @@ test:
 
 run-dev: build
 	@-pkill -x $(APP_NAME) 2>/dev/null && sleep 0.5 || true
-	@rm -rf $(DEBUG_BUNDLE)
-	@mkdir -p $(DEBUG_BUNDLE)/Contents/MacOS
-	@mkdir -p $(DEBUG_BUNDLE)/Contents/Frameworks
-	@cp .build/debug/$(APP_NAME) $(DEBUG_BUNDLE)/Contents/MacOS/
-	@cp .build/debug/$(CLI_NAME) $(DEBUG_BUNDLE)/Contents/MacOS/
-	@cp .build/debug/libStatusBarKit.dylib $(DEBUG_BUNDLE)/Contents/Frameworks/
-	@cp Resources/Info.plist $(DEBUG_BUNDLE)/Contents/
-	@if [ -f StatusBar.entitlements ]; then \
-		codesign --force --deep --entitlements StatusBar.entitlements -s - $(DEBUG_BUNDLE); \
-	fi
+	$(call assemble_bundle,$(DEBUG_BUNDLE),.build/debug)
 	open $(DEBUG_BUNDLE)
 
 run-app: bundle
@@ -38,21 +45,11 @@ run-app: bundle
 	open $(APP_BUNDLE)
 
 bundle: release
-	@echo "Creating $(APP_BUNDLE)..."
-	rm -rf $(APP_BUNDLE)
-	mkdir -p $(APP_BUNDLE)/Contents/MacOS
-	mkdir -p $(APP_BUNDLE)/Contents/Frameworks
-	mkdir -p $(APP_BUNDLE)/Contents/Resources
-	cp .build/release/$(APP_NAME) $(APP_BUNDLE)/Contents/MacOS/
-	cp .build/release/$(CLI_NAME) $(APP_BUNDLE)/Contents/MacOS/
-	cp .build/release/libStatusBarKit.dylib $(APP_BUNDLE)/Contents/Frameworks/
-	cp Resources/Info.plist $(APP_BUNDLE)/Contents/
-	@if [ -f StatusBar.entitlements ]; then \
-		codesign --force --deep --entitlements StatusBar.entitlements -s - $(APP_BUNDLE); \
-	fi
-	@echo "Done: $(APP_BUNDLE)"
+	$(call assemble_bundle,$(APP_BUNDLE),.build/release)
+	codesign --verify --strict $(APP_BUNDLE)
 
 package: bundle
+	rm -f $(APP_NAME).zip
 	zip -r $(APP_NAME).zip $(APP_BUNDLE)
 
 install-cli: build

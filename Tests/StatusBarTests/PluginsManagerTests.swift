@@ -267,7 +267,7 @@ struct PluginsManagerTests {
     }
 
     @Test("Concurrent removes queue through the mutation chain instead of racing")
-    func concurrentRemoveSerializes() async throws {
+    func concurrentRemoveSerializes() async {
         // Two unknown-source removes started in parallel must both reach the unknown branch.
         // If the serializer had the chain bug (second caller doesn't await the first's task),
         // they'd interleave on currentManifest/currentLock. The observable check is weak — both
