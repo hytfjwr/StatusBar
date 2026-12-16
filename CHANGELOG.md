@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - feat: sign releases with a stable self-signed certificate (#156)
 
+> **Note:** Because the signature changes from ad hoc to a certificate, macOS asks for StatusBar's permissions (Apple Events, Bluetooth, Calendars, Microphone) once more after this update. Later updates keep them.
+
 ## [0.20.3] - 2026-12-11
 
 - chore(deps): bump StatusBarKit to 1.10.3 and fix ProcessInfoService comment (#154)
