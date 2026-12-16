@@ -14,6 +14,9 @@ jobs:
     runs-on: macos-26
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+    env:
+      SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
+      SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,14 +41,27 @@ jobs:
           fi
           echo "previous_tag=${PREV}" >> "$GITHUB_OUTPUT"
 
+      # A stable signing identity keeps users' privacy permissions across updates.
+      - name: Import signing certificate
+        if: env.SIGNING_CERTIFICATE_P12_BASE64 != ''
+        run: scripts/import-signing-cert.sh
+
+      - name: Warn about ad-hoc signing
+        if: env.SIGNING_CERTIFICATE_P12_BASE64 == ''
+        run: echo "::warning::SIGNING_CERTIFICATE_P12_BASE64 is not set. Signing ad hoc; users must grant permissions again after this update."
+
+      - name: Build & Package
+        run: make package
+
+      - name: Show signature
+        run: codesign -dvv StatusBar.app 2>&1 | grep -E '^(Identifier|Authority|Signature)='
+
+      # Tag only after the build passed, so a failed build leaves no tag behind.
       - name: Create and push tag
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           git tag "$TAG"
           git push origin "$TAG"
-
-      - name: Build & Package
-        run: make package
 
       - name: Create GitHub release
         env:
@@ -61,6 +77,13 @@ jobs:
             StatusBar.zip \
             --title "$TAG" \
             $NOTES_FLAG
+
+      - name: Remove temporary keychain
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -e "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN"
+          fi
 
   update-homebrew:
     needs: publish
@@ -81,7 +104,7 @@ jobs:
           SHA256=$(curl -fsSL --retry 3 --retry-delay 2 "$ZIP_URL" | sha256sum | cut -d' ' -f1)
           VERSION="${TAG#v}"
 
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/hytfjwr/homebrew-statusbar.git" tap
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/hytfjwr/homebrew-tap.git" tap
           cd tap
 
           BRANCH="release/statusbar-${TAG}"
@@ -97,14 +120,14 @@ jobs:
           git push --force-with-lease origin "$BRANCH"
 
           # Skip PR creation if one already exists for this branch
-          EXISTING=$(gh pr list --repo hytfjwr/homebrew-statusbar --head "$BRANCH" --json number --jq '.[0].number')
+          EXISTING=$(gh pr list --repo hytfjwr/homebrew-tap --head "$BRANCH" --json number --jq '.[0].number')
           if [ -n "$EXISTING" ]; then
             echo "PR #${EXISTING} already exists for ${BRANCH}, skipping"
             exit 0
           fi
 
           gh pr create \
-            --repo hytfjwr/homebrew-statusbar \
+            --repo hytfjwr/homebrew-tap \
             --head "$BRANCH" \
             --title "statusbar ${TAG}" \
             --body "$(cat <<EOF
