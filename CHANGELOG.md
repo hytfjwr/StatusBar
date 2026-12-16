@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.4] - 2026-12-16
+
+- feat: sign releases with a stable self-signed certificate (#156)
+
 ## [0.20.3] - 2026-12-11
 
 - chore(deps): bump StatusBarKit to 1.10.3 and fix ProcessInfoService comment (#154)
