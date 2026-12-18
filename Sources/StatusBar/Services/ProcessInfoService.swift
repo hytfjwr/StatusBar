@@ -21,16 +21,22 @@ enum ProcessInfoService {
         case memory
     }
 
-    /// Runs `ps` and returns the top rows sorted by the given key. Returns `[]` on failure.
     /// `ps` already sorts by the key and the popups show only the top few rows
-    /// (`topByCPU` / `topByMemory`), so `head` trims the list before parsing.
+    /// (`topByCPU` / `topByMemory`), so only the first rows are parsed.
+    static let rowLimit = 40
+
+    /// Runs `ps` and returns the top rows sorted by the given key. Returns `[]` on failure.
     static func sample(sortedBy key: SortKey) async -> [ProcessSample] {
-        let sortFlag = key == .cpu ? "-r" : "-m"
-        let command = "ps -Aeo pid=,pcpu=,rss=,comm= \(sortFlag) | head -n 40"
-        guard let output = try? await ShellCommand.run(command, timeout: 3) else {
+        // argv form: no shell is involved, so nothing in the command line is interpreted.
+        guard let output = try? await ShellCommand.run("/bin/ps", arguments: psArguments(sortedBy: key), timeout: 3) else {
             return []
         }
-        return parsePSOutput(output)
+        let rows = output.split(separator: "\n").prefix(rowLimit).joined(separator: "\n")
+        return parsePSOutput(rows)
+    }
+
+    nonisolated static func psArguments(sortedBy key: SortKey) -> [String] {
+        ["-Aeo", "pid=,pcpu=,rss=,comm=", key == .cpu ? "-r" : "-m"]
     }
 
     /// Parses `ps -Areo pid=,pcpu=,rss=,comm=` output. Pure function for testability.

@@ -61,6 +61,22 @@ struct ProcessInfoServiceTests {
         #expect(ProcessInfoService.parsePSOutput("").isEmpty)
     }
 
+    // MARK: - sample
+
+    @Test("Sort key maps to the ps sort flag")
+    func psArgumentsSortFlag() {
+        #expect(ProcessInfoService.psArguments(sortedBy: .cpu) == ["-Aeo", "pid=,pcpu=,rss=,comm=", "-r"])
+        #expect(ProcessInfoService.psArguments(sortedBy: .memory) == ["-Aeo", "pid=,pcpu=,rss=,comm=", "-m"])
+    }
+
+    @Test("Runs ps without a shell and caps the rows")
+    func sampleRunsPS() async {
+        let samples = await ProcessInfoService.sample(sortedBy: .memory)
+
+        #expect(!samples.isEmpty)
+        #expect(samples.count <= ProcessInfoService.rowLimit)
+    }
+
     // MARK: - topByCPU / topByMemory
 
     @Test("topByCPU sorts descending and applies the limit")
