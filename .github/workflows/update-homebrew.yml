@@ -15,8 +15,10 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     env:
-      SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
-      SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+      # Only whether the certificate is set, so the step conditions below can
+      # read it. The secrets themselves go to the import step alone: every
+      # other step, including third-party actions, runs without them.
+      HAS_SIGNING_CERT: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,11 +45,14 @@ jobs:
 
       # A stable signing identity keeps users' privacy permissions across updates.
       - name: Import signing certificate
-        if: env.SIGNING_CERTIFICATE_P12_BASE64 != ''
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
         run: scripts/import-signing-cert.sh
 
       - name: Warn about ad-hoc signing
-        if: env.SIGNING_CERTIFICATE_P12_BASE64 == ''
+        if: env.HAS_SIGNING_CERT != 'true'
         run: echo "::warning::SIGNING_CERTIFICATE_P12_BASE64 is not set. Signing ad hoc; users must grant permissions again after this update."
 
       - name: Build & Package
