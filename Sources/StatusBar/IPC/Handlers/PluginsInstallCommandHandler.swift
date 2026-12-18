@@ -41,7 +41,19 @@ struct PluginsInstallCommandHandler: CommandHandling {
         // from disk, throwing away graph buffers, popup state, and other in-memory state —
         // surprising behavior for an idempotent `sbar plugins install` re-run.
         if result.action != .skipped {
-            _ = hotLoad(record: record)
+            let bundleURL = Self.bundleURL(for: record)
+            let activation = DylibPluginLoader.shared.activate(
+                pluginID: record.id, bundleURL: bundleURL, enabled: record.enabled, into: .shared
+            )
+            // After an undone update the registry holds the version that was put back; the
+            // message says so instead of reporting the new one.
+            let previous = manager.pluginStore.record(forID: record.id)?.version
+            if let message = activation.failureMessage(
+                name: record.name, newVersion: record.version, previousVersion: previous
+            ) {
+                logger.warning("\(record.id) did not load after the install: \(message)")
+                throw IPCError.internalError(message)
+            }
         }
 
         return .pluginInstalled(InstalledPluginDTO(
@@ -52,48 +64,6 @@ struct PluginsInstallCommandHandler: CommandHandling {
             source: source,
             installedAt: record.installedAt
         ))
-    }
-
-    /// Hot-load (or hot-reload, when the plugin was already loaded at a previous version) and
-    /// start any newly added widgets. Returns true when the widgets are usable without restart.
-    private func hotLoad(record: InstalledPluginRecord) -> Bool {
-        let loader = DylibPluginLoader.shared
-        let registry = WidgetRegistry.shared
-        let bundleURL = Self.bundleURL(for: record)
-
-        if loader.isLoaded(record.id) {
-            do {
-                _ = try loader.reload(pluginID: record.id, bundleURL: bundleURL, into: registry)
-                registry.finalizeRegistration()
-                startWidgets(for: record.id, in: registry, loader: loader)
-                return true
-            } catch {
-                logger.warning("Hot-reload failed for \(record.id): \(error.localizedDescription)")
-                return false
-            }
-        }
-
-        let existingIDs = Set(registry.layout.map(\.id))
-        do {
-            _ = try loader.load(bundleURL: bundleURL, into: registry)
-            registry.finalizeRegistration()
-            let widgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widget in widgets where !existingIDs.contains(widget.id) {
-                widget.start()
-            }
-            return true
-        } catch {
-            logger.warning("Hot-load failed for \(record.id): \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    private func startWidgets(for pluginID: String, in registry: WidgetRegistry, loader: DylibPluginLoader) {
-        let widgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-        let pluginWidgetIDs = Set(loader.widgetIDs(for: pluginID))
-        for widget in widgets where pluginWidgetIDs.contains(widget.id) {
-            widget.start()
-        }
     }
 
     static func bundleURL(for record: InstalledPluginRecord) -> URL {

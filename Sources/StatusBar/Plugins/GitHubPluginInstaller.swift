@@ -243,11 +243,30 @@ final class GitHubPluginInstaller {
         let manifest = try validateBundle(pluginBundle)
         try checkOwnership(of: manifest.id, owner: owner, repo: repo)
         let bundleName = try bundleName(for: manifest)
-        let destURL = try placeBundle(pluginBundle, named: bundleName)
-        let record = try registerRecord(
-            manifest: manifest, destURL: destURL,
-            owner: owner, repo: repo, releaseVersion: resolvedVersion
-        )
+        let previousRecord = store.record(forID: manifest.id)
+        let destURL = try placeBundle(pluginBundle, named: bundleName, pluginID: manifest.id, previousRecord: previousRecord)
+        let record: InstalledPluginRecord
+        do {
+            record = try registerRecord(
+                manifest: manifest, destURL: destURL,
+                owner: owner, repo: repo, releaseVersion: resolvedVersion
+            )
+        } catch {
+            switch PluginUpdateBackups.shared.rollBack(destURL) {
+            case .noBackup:
+                // First install: nothing to restore, so take the half-installed plugin away.
+                try? FileManager.default.removeItem(at: destURL)
+                try? store.remove(id: manifest.id)
+                throw error
+            case .restored:
+                throw error
+            case let .failed(pluginID, restoreError):
+                throw PluginUpdateError.restoreFailed(
+                    pluginID: pluginID, reason: error.localizedDescription,
+                    restoreError: restoreError.localizedDescription
+                )
+            }
+        }
         logger.info("Installed plugin \(manifest.name) v\(resolvedVersion)")
         return record
     }
@@ -367,58 +386,6 @@ final class GitHubPluginInstaller {
         return manifest
     }
 
-    /// A bundle name must be a plain file name that is not hidden. Manifest ids already pass the
-    /// loader's field check; this also rules out a leading dot or dash.
-    private static let bundleNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
-
-    /// Folder name (without `.statusplugin`) to install a plugin under. New installs use the
-    /// manifest id, so two plugins can no longer share a folder just because their archives used
-    /// the same folder name. A plugin that is already installed keeps the folder its record
-    /// names: installs made before this rule used the archive's folder name, and the loader finds
-    /// bundles by scanning the directory, so they keep loading and updates replace them in place.
-    /// Throws when the folder already holds, or is recorded for, a different plugin id.
-    func bundleName(for manifest: DylibPluginManifest) throws -> String {
-        let name: String
-        if let existing = store.record(forID: manifest.id),
-           !existing.bundleName.isEmpty, !existing.bundleName.contains("/"),
-           ![".", ".."].contains(existing.bundleName)
-        {
-            name = existing.bundleName
-        } else {
-            guard manifest.id.wholeMatch(of: Self.bundleNamePattern) != nil else {
-                throw PluginLoadError.invalidManifestField("id", manifest.id)
-            }
-            name = manifest.id
-        }
-
-        // Compare case-insensitively: the default APFS volume treats "A" and "a" as one folder.
-        if let other = store.plugins.first(where: {
-            $0.id != manifest.id && $0.bundleName.lowercased() == name.lowercased()
-        }) {
-            logger.error("Bundle name \(name) is recorded for \(other.id), refusing to install \(manifest.id)")
-            throw GitHubPluginError.bundleNameTaken(name: name, owner: other.id)
-        }
-        let destURL = pluginsDirectory.appendingPathComponent("\(name).statusplugin")
-        if FileManager.default.fileExists(atPath: destURL.path) {
-            let onDisk = Self.manifestID(inBundle: destURL)
-            guard onDisk == manifest.id else {
-                logger.error("\(name).statusplugin on disk is not \(manifest.id), refusing to replace it")
-                throw GitHubPluginError.bundleNameTaken(name: name, owner: onDisk)
-            }
-        }
-        return name
-    }
-
-    /// Move the plugin bundle to the plugins directory, replacing any existing version.
-    private func placeBundle(_ pluginBundle: URL, named bundleName: String) throws -> URL {
-        let fm = FileManager.default
-        try fm.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
-        let destURL = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
-        do { try fm.removeItem(at: destURL) } catch CocoaError.fileNoSuchFile { /* first install */ }
-        try fm.moveItem(at: pluginBundle, to: destURL)
-        return destURL
-    }
-
     /// Create or update the plugin store record.
     private func registerRecord(
         manifest: DylibPluginManifest,
@@ -469,6 +436,7 @@ final class GitHubPluginInstaller {
         if FileManager.default.fileExists(atPath: bundleURL.path) {
             try FileManager.default.removeItem(at: bundleURL)
         }
+        PluginUpdateBackups.shared.discard(bundleURL)
 
         try store.remove(id: pluginID)
         logger.info("Uninstalled plugin \(record.name)")
@@ -829,6 +797,48 @@ extension GitHubPluginInstaller {
             .map { String($0.dropLast(".statusplugin".count)) }
     }
 
+    /// A bundle name must be a plain file name that is not hidden. Manifest ids already pass the
+    /// loader's field check; this also rules out a leading dot or dash.
+    private static let bundleNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+
+    /// Folder name (without `.statusplugin`) to install a plugin under. New installs use the
+    /// manifest id, so two plugins can no longer share a folder just because their archives used
+    /// the same folder name. A plugin that is already installed keeps the folder its record
+    /// names: installs made before this rule used the archive's folder name, and the loader finds
+    /// bundles by scanning the directory, so they keep loading and updates replace them in place.
+    /// Throws when the folder already holds, or is recorded for, a different plugin id.
+    func bundleName(for manifest: DylibPluginManifest) throws -> String {
+        let name: String
+        if let existing = store.record(forID: manifest.id),
+           !existing.bundleName.isEmpty, !existing.bundleName.contains("/"),
+           ![".", ".."].contains(existing.bundleName)
+        {
+            name = existing.bundleName
+        } else {
+            guard manifest.id.wholeMatch(of: Self.bundleNamePattern) != nil else {
+                throw PluginLoadError.invalidManifestField("id", manifest.id)
+            }
+            name = manifest.id
+        }
+
+        // Compare case-insensitively: the default APFS volume treats "A" and "a" as one folder.
+        if let other = store.plugins.first(where: {
+            $0.id != manifest.id && $0.bundleName.lowercased() == name.lowercased()
+        }) {
+            logger.error("Bundle name \(name) is recorded for \(other.id), refusing to install \(manifest.id)")
+            throw GitHubPluginError.bundleNameTaken(name: name, owner: other.id)
+        }
+        let destURL = pluginsDirectory.appendingPathComponent("\(name).statusplugin")
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            let onDisk = Self.manifestID(inBundle: destURL)
+            guard onDisk == manifest.id else {
+                logger.error("\(name).statusplugin on disk is not \(manifest.id), refusing to replace it")
+                throw GitHubPluginError.bundleNameTaken(name: name, owner: onDisk)
+            }
+        }
+        return name
+    }
+
     /// The id in a bundle's manifest.json, or nil when it cannot be read.
     private static func manifestID(inBundle bundle: URL) -> String? {
         let manifestURL = bundle.appendingPathComponent("manifest.json")
@@ -886,6 +896,370 @@ extension GitHubPluginInstaller {
         guard url.lowercased().hasPrefix(prefix) else {
             logger.error("Asset \(url) is not a release download of \(owner)/\(repo)")
             throw GitHubPluginError.untrustedDownloadURL(url)
+        }
+    }
+}
+
+// MARK: - Placing bundles
+
+extension GitHubPluginInstaller {
+    /// Largest data file `carryOverDataFiles` copies into an updated bundle.
+    nonisolated static let maxCarriedFileBytes = 1_048_576
+
+    /// Some plugins keep their own data inside their bundle (quickactions keeps `config.json`
+    /// there, and its next release moves it out on first launch). Replacing the bundle would delete
+    /// that data before the new code could move it, so each top-level entry of the old bundle that
+    /// the new bundle does not ship is copied into the staged new bundle, before it replaces the
+    /// old one. What the new bundle ships under the same name wins.
+    ///
+    /// Data files are copied: regular files that are not `manifest.json`, a dylib or shared
+    /// library, executable, or Mach-O. The copy keeps the file's permissions without execute bits
+    /// (0600 stays 0600). Everything else (folders, links, special files, code) is left behind,
+    /// and its names are returned so the user can be told. A data file larger than
+    /// `maxCarriedFileBytes`, or one that cannot be read or written, fails the update, so the
+    /// installed version and its data stay as they were.
+    ///
+    /// Both bundles are opened without following links and every file is opened relative to them,
+    /// so a link (the old bundle itself, or a file in it) cannot make this read or write a file
+    /// elsewhere. Copies are created only if missing (`O_EXCL`), as 0600, and get their final
+    /// permissions through the open file.
+    /// - Returns: The names of the entries that were not copied.
+    nonisolated static func carryOverDataFiles(from oldBundle: URL, into newBundle: URL) throws -> [String] {
+        let oldFD = try openBundleFolder(oldBundle)
+        defer { close(oldFD) }
+        let newFD = try openBundleFolder(newBundle)
+        defer { close(newFD) }
+
+        var notCarried: [String] = []
+        for name in try directoryEntries(oldFD).sorted()
+            where name != "manifest.json" && name != PluginBundleChecks.dylibName
+        {
+            var info = stat()
+            // Anything the new bundle ships under that name (even a dangling link) wins.
+            if fstatat(newFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                continue
+            }
+            guard errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard let data = try readCarriableFile(named: name, in: oldFD) else {
+                logger.warning("Not carrying \(name) over to the updated plugin: it is not a data file")
+                notCarried.append(name)
+                continue
+            }
+            try writeNewFile(named: name, in: newFD, contents: data.contents, mode: data.mode & 0o666)
+        }
+        return notCarried
+    }
+
+    /// A bundle folder opened without following a link at its own path.
+    nonisolated private static func openBundleFolder(_ url: URL) throws -> Int32 {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR {
+                throw PluginLoadError.bundleNotAFolder(url.lastPathComponent)
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return fd
+    }
+
+    /// Names in the open folder `fd`, without "." and "..".
+    nonisolated private static func directoryEntries(_ fd: Int32) throws -> [String] {
+        let copy = dup(fd)
+        guard copy >= 0, let dir = fdopendir(copy) else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            if copy >= 0 {
+                close(copy)
+            }
+            throw POSIXError(code)
+        }
+        defer { closedir(dir) }
+        var names: [String] = []
+        errno = 0
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            if name != ".", name != ".." {
+                names.append(name)
+            }
+        }
+        guard errno == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return names
+    }
+
+    /// The contents and permission bits of `name` in the open folder `dirFD` when it is a data file
+    /// `carryOverDataFiles` copies, else nil. Opened without following links and checked on the
+    /// open file, so it cannot be swapped for something else between the check and the read.
+    nonisolated private static func readCarriableFile(
+        named name: String,
+        in dirFD: Int32
+    ) throws -> (contents: Data, mode: mode_t)? {
+        if ["dylib", "so"].contains((name as NSString).pathExtension.lowercased()) {
+            return nil
+        }
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            // ELOOP: a symbolic link, which is never copied.
+            if errno == ELOOP {
+                return nil
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o111 == 0 else {
+            return nil
+        }
+        let contents = try handle.read(upToCount: maxCarriedFileBytes + 1) ?? Data()
+        guard info.st_size <= maxCarriedFileBytes, contents.count <= maxCarriedFileBytes else {
+            throw PluginUpdateError.dataFileTooLarge(name: name, limit: maxCarriedFileBytes)
+        }
+        guard !PluginBundleChecks.machOMagics.contains([UInt8](contents.prefix(4))) else {
+            return nil
+        }
+        return (contents, info.st_mode & 0o777)
+    }
+
+    /// Create `name` in the open folder `dirFD` (failing if anything is already there, a link
+    /// included), write `contents`, and set `mode` on the open file.
+    nonisolated private static func writeNewFile(named name: String, in dirFD: Int32, contents: Data, mode: mode_t) throws {
+        let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: contents)
+        guard fchmod(fd, mode) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    /// Tell the user which entries of the installed version an update leaves behind.
+    private static func reportNotCarriedOver(_ names: [String], pluginID: String) {
+        guard !names.isEmpty else {
+            return
+        }
+        ToastManager.shared.post(ToastRequest(
+            title: "Plugin files not kept",
+            message: "Updating \(pluginID) does not copy these entries of the installed version to the new one"
+                + " (only data files are copied): \(names.joined(separator: ", "))",
+            icon: "exclamationmark.triangle",
+            level: .warning,
+            duration: 12
+        ))
+    }
+
+    /// Put a validated bundle in the plugins directory without a moment where neither version is
+    /// there. The bundle is staged next to the destination under a hidden name the loader skips,
+    /// checked again there (moving out of the temp directory can be a copy), and swapped in with
+    /// `replaceItemAt`. On an update the old bundle's own data files are carried over first (see
+    /// `carryOverDataFiles`), and the replaced version is kept until the new one loads; see
+    /// `PluginUpdateBackups`.
+    private func placeBundle(
+        _ pluginBundle: URL,
+        named bundleName: String,
+        pluginID: String,
+        previousRecord: InstalledPluginRecord?
+    ) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
+        let destURL = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
+        let stagingDir = pluginsDirectory.appendingPathComponent(
+            "\(PluginUpdateBackups.stagingPrefix)\(UUID().uuidString)"
+        )
+        try fm.createDirectory(
+            at: stagingDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        try fm.moveItem(at: pluginBundle, to: stagingDir.appendingPathComponent(pluginBundle.lastPathComponent))
+        let staged = try Self.findSinglePluginBundle(in: stagingDir)
+        var notCarried: [String] = []
+        if fm.fileExists(atPath: destURL.path) {
+            notCarried = try Self.carryOverDataFiles(from: destURL, into: staged)
+        }
+        _ = try validateBundle(staged)
+        defer { Self.reportNotCarriedOver(notCarried, pluginID: pluginID) }
+
+        guard fm.fileExists(atPath: destURL.path) else {
+            try fm.moveItem(at: staged, to: destURL)
+            return destURL
+        }
+        let backups = PluginUpdateBackups.shared
+        if backups.hasBackup(for: destURL) {
+            // An earlier update has not been loaded yet. Its backup is the version that last
+            // ran, so keep it and drop the version that never loaded.
+            _ = try fm.replaceItemAt(destURL, withItemAt: staged)
+            return destURL
+        }
+        let backupURL = PluginUpdateBackups.backupURL(for: destURL)
+        try? fm.removeItem(at: backupURL) // left over from an earlier run
+        _ = try fm.replaceItemAt(
+            destURL,
+            withItemAt: staged,
+            backupItemName: backupURL.lastPathComponent,
+            options: .withoutDeletingBackupItem
+        )
+        backups.keep(
+            PluginUpdateBackups.Backup(
+                backupURL: backupURL, pluginID: pluginID, previousRecord: previousRecord, store: store
+            ),
+            for: destURL
+        )
+        return destURL
+    }
+}
+
+// MARK: - PluginUpdateError
+
+/// An update that was placed but did not end up running.
+enum PluginUpdateError: Error, LocalizedError {
+    /// The update failed to load and the version before it was put back.
+    case rolledBack(pluginID: String, reason: String)
+    /// The update failed and the version before it could not be put back. Its copy stays in the
+    /// plugins folder as `.<name>.statusplugin.previous`.
+    case restoreFailed(pluginID: String, reason: String, restoreError: String)
+    /// The installed version keeps a data file in its folder that is too large to copy into the
+    /// new version; nothing was changed.
+    case dataFileTooLarge(name: String, limit: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case let .rolledBack(id, reason):
+            "The update of \(id) could not be loaded (\(reason)), so the previous version was put back."
+        case let .restoreFailed(id, reason, restoreError):
+            "The update of \(id) could not be loaded (\(reason)), and the previous version could not be "
+                + "put back (\(restoreError)). Reinstall the plugin."
+        case let .dataFileTooLarge(name, limit):
+            "The installed version keeps \(name) in its folder, which is larger than"
+                + " \(GitHubPluginError.formatBytes(limit)) and so is not copied to the new version."
+                + " The update was not installed, so the installed version and its files are unchanged."
+        }
+    }
+}
+
+// MARK: - PluginUpdateBackups
+
+/// Previous versions kept while an update waits to be loaded. The installer keeps one when it
+/// swaps a new bundle over an old one; the loader drops it once the new bundle loads, or puts
+/// the old bundle and its registry record back when the new one fails to load. Kept in memory
+/// only: after a restart the new bundle stays, and `removeLeftovers` deletes stale copies.
+@MainActor
+final class PluginUpdateBackups {
+    static let shared = PluginUpdateBackups()
+
+    struct Backup {
+        let backupURL: URL
+        let pluginID: String
+        /// Registry record before the update; nil when the replaced folder had none.
+        let previousRecord: InstalledPluginRecord?
+        let store: PluginStore
+        /// The old bundle is back in place; only its registry record still needs restoring.
+        var bundleRestored = false
+    }
+
+    /// How putting the previous version back went.
+    enum RestoreOutcome {
+        /// There was no update waiting: nothing to put back.
+        case noBackup
+        case restored(pluginID: String)
+        /// The backup is still tracked (and on disk unless it was already moved back), so a
+        /// later attempt or an uninstall can deal with it.
+        case failed(pluginID: String, error: any Error)
+    }
+
+    /// Hidden names the loader skips: its scan only picks up `*.statusplugin`.
+    nonisolated static let stagingPrefix = ".staging-"
+    nonisolated static let backupSuffix = ".previous"
+
+    private var backups: [String: Backup] = [:]
+
+    nonisolated static func backupURL(for bundleURL: URL) -> URL {
+        bundleURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(bundleURL.lastPathComponent)\(backupSuffix)")
+    }
+
+    private static func key(_ bundleURL: URL) -> String {
+        bundleURL.standardizedFileURL.path
+    }
+
+    func hasBackup(for bundleURL: URL) -> Bool {
+        backups[Self.key(bundleURL)] != nil
+    }
+
+    func keep(_ backup: Backup, for bundleURL: URL) {
+        backups[Self.key(bundleURL)] = backup
+    }
+
+    /// The new bundle loaded: the old one is no longer needed.
+    func commit(_ bundleURL: URL) {
+        guard let backup = backups.removeValue(forKey: Self.key(bundleURL)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: backup.backupURL)
+    }
+
+    /// Put the old bundle and its registry record back. The backup stays tracked until both are
+    /// back, so a failure never loses the only copy of the version that last worked.
+    func rollBack(_ bundleURL: URL) -> RestoreOutcome {
+        let key = Self.key(bundleURL)
+        guard var backup = backups[key] else {
+            return .noBackup
+        }
+        do {
+            if !backup.bundleRestored {
+                _ = try FileManager.default.replaceItemAt(bundleURL, withItemAt: backup.backupURL)
+                backup.bundleRestored = true
+                backups[key] = backup
+            }
+            if let previous = backup.previousRecord {
+                try backup.store.add(previous)
+            } else {
+                try backup.store.remove(id: backup.pluginID)
+            }
+        } catch {
+            logger.error("Failed to restore the previous version of \(backup.pluginID): \(error.localizedDescription)")
+            return .failed(pluginID: backup.pluginID, error: error)
+        }
+        backups.removeValue(forKey: key)
+        logger.warning("Restored the previous version of \(backup.pluginID)")
+        return .restored(pluginID: backup.pluginID)
+    }
+
+    /// The plugin was uninstalled: its backup goes too.
+    func discard(_ bundleURL: URL) {
+        guard let backup = backups.removeValue(forKey: Self.key(bundleURL)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: backup.backupURL)
+    }
+
+    /// Delete staging folders and backups left by an install that did not finish (the app quit
+    /// or crashed). Called once at startup, before anything is installed. Only folders named the
+    /// way the installer names them are removed; anything else that merely starts the same way
+    /// (a local plugin, a user's file) is left alone.
+    nonisolated static func removeLeftovers(in pluginsDirectory: URL) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: pluginsDirectory.path) else {
+            return
+        }
+        // Staging folders are the prefix and a UUID; backups are `.<bundle name>.statusplugin.previous`.
+        let staging = /^\.staging-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/
+        let backup = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]*\.statusplugin\.previous$/
+        for name in names where name.wholeMatch(of: staging) != nil || name.wholeMatch(of: backup) != nil {
+            let url = pluginsDirectory.appendingPathComponent(name)
+            // Not followed: a link with an installer-like name is not the installer's.
+            guard (try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory else {
+                continue
+            }
+            try? fm.removeItem(at: url)
         }
     }
 }

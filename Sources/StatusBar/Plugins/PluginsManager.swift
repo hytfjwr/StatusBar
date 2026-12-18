@@ -21,6 +21,13 @@ struct PluginsSyncResult {
         !installed.isEmpty || !updated.isEmpty || !uninstalled.isEmpty
     }
 
+    /// A plugin this sync installed or updated did not end up running: count it as failed.
+    mutating func recordActivationFailure(pluginID: String, message: String) {
+        installed.removeAll { $0 == pluginID }
+        updated.removeAll { $0 == pluginID }
+        errors.append((source: pluginID, message: message))
+    }
+
     /// Short human-readable summary for toasts and UI labels.
     var summary: String {
         let parts: [String] = [
