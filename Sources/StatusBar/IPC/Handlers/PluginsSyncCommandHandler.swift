@@ -3,6 +3,7 @@ import StatusBarKit
 @MainActor
 struct PluginsSyncCommandHandler: CommandHandling {
     let commandKey = "pluginsSync"
+    var manager: PluginsManager = .shared
 
     func handle(_ command: IPCCommand) async throws -> IPCPayload {
         guard case let .pluginsSync(frozen) = command else {
@@ -12,7 +13,7 @@ struct PluginsSyncCommandHandler: CommandHandling {
         // acknowledge immediately; surface the outcome through toast notifications.
         Task { @MainActor in
             do {
-                let result = try await PluginsManager.shared.sync(frozen: frozen)
+                let result = try await manager.sync(frozen: frozen)
                 postResultToast(result, frozen: frozen)
             } catch {
                 ToastManager.shared.post(ToastRequest(
