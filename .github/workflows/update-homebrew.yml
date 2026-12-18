@@ -51,6 +51,11 @@ jobs:
             exit 1
           fi
           TAG="${BRANCH#release/}"
+          plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          if [ "v$plist_version" != "$TAG" ]; then
+            echo "::error::Info.plist says $plist_version but the branch is $BRANCH"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
           # Find previous tag for release notes
