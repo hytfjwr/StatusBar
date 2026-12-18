@@ -123,7 +123,7 @@ struct GitHubPluginInstallerLimitsTests {
         let (bundle, tempDir) = try await installer.extractAndValidate(zipData: archive, assetName: "p.zip")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         #expect(throws: GitHubPluginError.self) {
-            _ = try installer.readAndValidateManifest(in: bundle)
+            _ = try installer.validateBundle(bundle)
         }
     }
 

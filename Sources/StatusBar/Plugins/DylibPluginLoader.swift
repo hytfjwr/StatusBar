@@ -1,24 +1,49 @@
-import CryptoKit
 import Foundation
 import OSLog
 import StatusBarKit
+import Synchronization
 
 private let logger = Logger(subsystem: "com.statusbar", category: "DylibPluginLoader")
+
+// MARK: - PluginCompatibilityError
+
+enum PluginCompatibilityError: Error, LocalizedError, Equatable {
+    /// The plugin's manifest.json `statusBarKitVersion` is not a plain MAJOR.MINOR[.PATCH] version.
+    case unreadablePluginVersion(String)
+    /// This app's own StatusBarKit version does not parse, so no plugin can be checked.
+    case unreadableHostVersion(String)
+    case incompatible(required: String, current: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .unreadablePluginVersion(value):
+            "The plugin's statusBarKitVersion \"\(value)\" is not a version this app can check"
+                + " (expected MAJOR.MINOR.PATCH, without a suffix), so the plugin was not installed or loaded."
+        case let .unreadableHostVersion(value):
+            "This app's StatusBarKit version \"\(value)\" cannot be compared with plugins,"
+                + " so no plugin is installed or loaded."
+        case let .incompatible(required, current):
+            "Incompatible StatusBarKit version: plugin requires \(required), app has \(current)"
+        }
+    }
+}
 
 // MARK: - PluginLoadError
 
 enum PluginLoadError: Error, LocalizedError {
     case manifestNotFound(URL)
     case manifestDecodingFailed(URL, any Error)
-    case incompatibleStatusBarKitVersion(required: String, current: String)
     case dylibNotFound(URL)
     case dlopenFailed(String)
     case symbolNotFound(String)
     case pluginBoxCastFailed
     case pluginFactoryFailed
-    case sha256Mismatch(expected: String, actual: String)
     case invalidManifestField(String, String)
     case duplicatePluginID(String)
+    case unexpectedCode([String])
+    case unsafeBundleEntry(String)
+    case unreadableBundle(String)
+    case bundleNotAFolder(String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -32,8 +57,6 @@ enum PluginLoadError: Error, LocalizedError {
             return "manifest.json not found at \(redact(url))"
         case let .manifestDecodingFailed(url, error):
             return "Failed to decode manifest at \(redact(url)): \(error.localizedDescription)"
-        case let .incompatibleStatusBarKitVersion(required, current):
-            return "Incompatible StatusBarKit version: plugin requires \(required), app has \(current)"
         case let .dylibNotFound(url):
             return "Plugin dylib not found at \(redact(url))"
         case let .dlopenFailed(message):
@@ -44,12 +67,18 @@ enum PluginLoadError: Error, LocalizedError {
             return "Failed to cast plugin factory result to PluginBox"
         case .pluginFactoryFailed:
             return "Plugin factory returned nil"
-        case let .sha256Mismatch(expected, actual):
-            return "SHA-256 mismatch: expected \(expected), got \(actual)"
         case let .invalidManifestField(field, _):
             return "Invalid manifest field '\(field)': contains disallowed characters"
         case let .duplicatePluginID(id):
             return "Duplicate plugin ID: '\(id)' is already loaded"
+        case let .unexpectedCode(paths):
+            return "Plugin bundle contains code other than \(PluginBundleChecks.dylibName): \(paths.joined(separator: ", "))"
+        case let .unsafeBundleEntry(path):
+            return "Plugin bundle contains a symbolic link or a special file: \(path)"
+        case let .unreadableBundle(reason):
+            return "Could not read the plugin bundle: \(reason)"
+        case let .bundleNotAFolder(name):
+            return "The plugin bundle \(name) is a symbolic link or not a folder"
         }
     }
 }
@@ -155,7 +184,7 @@ final class DylibPluginLoader {
             return PluginLoadResult(manifest: manifest, error: nil)
         } catch let error as PluginLoadError {
             let manifestURL = bundleURL.appendingPathComponent("manifest.json")
-            let manifest = try? readManifest(at: manifestURL)
+            let manifest = try? readManifest(at: manifestURL, followLinks: false)
             let fallback = manifest ?? DylibPluginManifest(
                 id: bundleName,
                 name: bundleName,
@@ -212,28 +241,24 @@ final class DylibPluginLoader {
     /// Returns the manifest on success.
     @discardableResult
     func load(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+        try PluginBundleChecks.requireBundleFolder(bundleURL)
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
-        let manifest = try readManifest(at: manifestURL)
+        let manifest = try readManifest(at: manifestURL, followLinks: false)
 
         // Validate manifest fields
         try validateManifestFields(manifest)
 
         // Version compatibility check
-        try validateCompatibility(manifest)
+        try PluginBundleChecks.checkCompatibility(of: manifest)
 
         // Reject duplicate plugin IDs
         guard loadedHandles[manifest.id] == nil else {
             throw PluginLoadError.duplicatePluginID(manifest.id)
         }
 
-        // Find the dylib
-        let dylibURL = findDylib(in: bundleURL, manifest: manifest)
-        guard let dylibURL, FileManager.default.fileExists(atPath: dylibURL.path) else {
-            throw PluginLoadError.dylibNotFound(bundleURL)
-        }
-
-        // SHA-256 integrity verification
-        try verifyDylibIntegrity(at: dylibURL, manifest: manifest)
+        // Find the dylib. The manifest's own `sha256` is not checked: the plugin wrote it, so it
+        // proves nothing about who built the dylib. Downloads are checked against plugins-lock.yml.
+        let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true)
 
         // dlopen
         guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -284,7 +309,7 @@ final class DylibPluginLoader {
     @discardableResult
     func loadDev(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
-        let manifest = try readManifest(at: manifestURL)
+        let manifest = try readManifest(at: manifestURL, followLinks: true)
 
         // Validate manifest fields (security: sanitize entrySymbol etc.)
         try validateManifestFields(manifest)
@@ -296,11 +321,8 @@ final class DylibPluginLoader {
             throw PluginLoadError.duplicatePluginID(manifest.id)
         }
 
-        // Find the dylib
-        let dylibURL = findDylib(in: bundleURL, manifest: manifest)
-        guard let dylibURL, FileManager.default.fileExists(atPath: dylibURL.path) else {
-            throw PluginLoadError.dylibNotFound(bundleURL)
-        }
+        // Find the dylib. A bundle being developed may link to its build output.
+        let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true, followLinks: true)
 
         // dlopen
         guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -398,27 +420,17 @@ final class DylibPluginLoader {
 
     // MARK: - Private Helpers
 
-    private func readManifest(at url: URL) throws -> DylibPluginManifest {
+    private func readManifest(at url: URL, followLinks: Bool) throws -> DylibPluginManifest {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw PluginLoadError.manifestNotFound(url)
         }
+        // Only a regular file: reading a FIFO would block the main actor.
+        try PluginBundleChecks.requireRegularFile(url, followLinks: followLinks)
         do {
             let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(DylibPluginManifest.self, from: data)
         } catch {
             throw PluginLoadError.manifestDecodingFailed(url, error)
-        }
-    }
-
-    private func validateCompatibility(_ manifest: DylibPluginManifest) throws {
-        guard let pluginVersion = SemanticVersion(manifest.statusBarKitVersion),
-              let hostVersion = SemanticVersion(statusBarKitVersion),
-              hostVersion.isCompatible(with: pluginVersion)
-        else {
-            throw PluginLoadError.incompatibleStatusBarKitVersion(
-                required: manifest.statusBarKitVersion,
-                current: statusBarKitVersion
-            )
         }
     }
 
@@ -442,33 +454,188 @@ final class DylibPluginLoader {
             throw PluginLoadError.invalidManifestField("name", manifest.name)
         }
     }
+}
 
-    private func findDylib(in bundleURL: URL, manifest: DylibPluginManifest) -> URL? {
-        let fm = FileManager.default
-        // Look for any .dylib file in the bundle
-        if let contents = try? fm.contentsOfDirectory(at: bundleURL, includingPropertiesForKeys: nil) {
-            return contents.first { $0.pathExtension == "dylib" }
-        }
-        return nil
+// MARK: - PluginBundleChecks
+
+/// Checks shared by the installer (before a bundle is placed) and the loader (before dlopen),
+/// so the two agree on which bundles are acceptable.
+enum PluginBundleChecks {
+    /// The only dylib a bundle may ship. The manifest has no field naming it; the plugin
+    /// template's Makefile always copies the built dylib to this name.
+    static let dylibName = "plugin.dylib"
+
+    /// Whether a plugin built against `pluginKitVersion` can be loaded by a host built against
+    /// `hostKitVersion`. See `checkCompatibility(pluginKitVersion:hostKitVersion:)`.
+    static func isCompatible(pluginKitVersion: String, hostKitVersion: String = statusBarKitVersion) -> Bool {
+        (try? checkCompatibility(pluginKitVersion: pluginKitVersion, hostKitVersion: hostKitVersion)) != nil
     }
 
-    /// Verify dylib SHA-256 hash against manifest if the manifest specifies one.
-    private func verifyDylibIntegrity(at dylibURL: URL, manifest: DylibPluginManifest) throws {
-        guard let expectedHash = manifest.sha256 else {
-            logger.warning("Plugin \(manifest.name) has no sha256 in manifest — skipping integrity check")
-            return
+    /// The one compatibility check, used by the installer (before anything is replaced) and the
+    /// loader alike, so the installer never places a plugin the loader then refuses. It fails
+    /// closed: a version that does not parse (including prerelease or build suffixes such as
+    /// "1.10.3-beta", which cannot be ordered against a release) is refused, never skipped.
+    static func checkCompatibility(
+        pluginKitVersion: String,
+        hostKitVersion: String = statusBarKitVersion
+    ) throws {
+        guard let hostVersion = parseVersion(hostKitVersion) else {
+            throw PluginCompatibilityError.unreadableHostVersion(hostKitVersion)
         }
-
-        let dylibData = try Data(contentsOf: dylibURL)
-        let actualHash = SHA256.hash(data: dylibData)
-            .map { String(format: "%02x", $0) }
-            .joined()
-
-        guard actualHash == expectedHash.lowercased() else {
-            logger.error("SHA-256 mismatch for \(manifest.name): expected \(expectedHash), got \(actualHash)")
-            throw PluginLoadError.sha256Mismatch(expected: expectedHash, actual: actualHash)
+        guard let pluginVersion = parseVersion(pluginKitVersion) else {
+            throw PluginCompatibilityError.unreadablePluginVersion(pluginKitVersion)
         }
+        guard hostVersion.isCompatible(with: pluginVersion) else {
+            throw PluginCompatibilityError.incompatible(required: pluginKitVersion, current: hostKitVersion)
+        }
+    }
 
-        logger.debug("SHA-256 verified for \(manifest.name)")
+    /// A plain MAJOR.MINOR[.PATCH] version, or nil. Checked here rather than left to
+    /// `SemanticVersion`, which reads "1.10.3-beta" as 1.10 and "1.x.3" as 1.3.
+    static func parseVersion(_ value: String) -> SemanticVersion? {
+        value.wholeMatch(of: /[0-9]+\.[0-9]+(\.[0-9]+)?/) == nil ? nil : SemanticVersion(value)
+    }
+
+    static func checkCompatibility(of manifest: DylibPluginManifest) throws {
+        try checkCompatibility(pluginKitVersion: manifest.statusBarKitVersion)
+    }
+
+    /// Return the dylib to load from a bundle. The bundle must ship `plugin.dylib` and no other
+    /// code (another dylib, a Mach-O file, or an executable file), so which file gets loaded never
+    /// depends on directory order. Every entry must be a regular file or a folder: a symbolic link
+    /// could point the dylib (or anything else) outside the bundle, and reading a FIFO or device
+    /// would block.
+    /// - Parameters:
+    ///   - allowLegacyName: Accept a bundle without `plugin.dylib` whose only code is a single
+    ///     `.dylib` at the top level. The loader allows this so bundles placed before the name was
+    ///     enforced keep loading; the installer does not.
+    ///   - followLinks: Accept symbolic links and judge them by what they point at. Only the
+    ///     development loader (`sbar plugins dev`) sets this.
+    static func dylibURL(in bundleURL: URL, allowLegacyName: Bool, followLinks: Bool = false) throws -> URL {
+        if !followLinks {
+            try requireBundleFolder(bundleURL)
+        }
+        let expected = bundleURL.appendingPathComponent(dylibName)
+        let hasExpected = FileManager.default.fileExists(atPath: expected.path)
+        let others = try codeFiles(in: bundleURL, followLinks: followLinks).filter { $0 != dylibName }
+
+        if hasExpected {
+            guard others.isEmpty else {
+                throw PluginLoadError.unexpectedCode(others)
+            }
+            try requireRegularFile(expected, followLinks: followLinks)
+            return expected
+        }
+        if allowLegacyName, others.count == 1, let legacy = others.first,
+           !legacy.contains("/"), legacy.hasSuffix(".dylib")
+        {
+            logger.warning("Loading \(legacy) from \(bundleURL.lastPathComponent): bundles should name it \(dylibName)")
+            return bundleURL.appendingPathComponent(legacy)
+        }
+        guard others.isEmpty else {
+            throw PluginLoadError.unexpectedCode(others)
+        }
+        throw PluginLoadError.dylibNotFound(bundleURL)
+    }
+
+    /// Throw unless the bundle itself is a folder and not a symbolic link to one. Every other check
+    /// looks inside the bundle: through a link they would read, and the loader would load, a folder
+    /// somewhere else.
+    static func requireBundleFolder(_ bundleURL: URL) throws {
+        guard try entryType(of: bundleURL, followLinks: false) == .typeDirectory else {
+            throw PluginLoadError.bundleNotAFolder(bundleURL.lastPathComponent)
+        }
+    }
+
+    /// Throw unless `url` is a regular file (or, with `followLinks`, a link to one).
+    static func requireRegularFile(_ url: URL, followLinks: Bool) throws {
+        let type = try entryType(of: url, followLinks: followLinks)
+        guard type == .typeRegular else {
+            throw PluginLoadError.unsafeBundleEntry(url.lastPathComponent)
+        }
+    }
+
+    /// The file type of `url` itself, or of what it points at with `followLinks`.
+    private static func entryType(of url: URL, followLinks: Bool) throws -> FileAttributeType? {
+        let fm = FileManager.default
+        do {
+            // attributesOfItem does not follow a link at the end of the path.
+            let type = try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+            guard type == .typeSymbolicLink, followLinks else {
+                return type
+            }
+            return try fm.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.type] as? FileAttributeType
+        } catch {
+            throw PluginLoadError.unreadableBundle("\(url.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
+    /// Bundle-relative paths of every file that looks like code: a `.dylib` or `.so`, a Mach-O
+    /// file under any name, or a file with an execute bit. Throws on a link (unless
+    /// `followLinks`), a special file, or anything that cannot be read.
+    private static func codeFiles(in bundleURL: URL, followLinks: Bool) throws -> [String] {
+        let enumerationError = Mutex<(any Error)?>(nil)
+        guard let enumerator = FileManager.default.enumerator(
+            at: bundleURL,
+            includingPropertiesForKeys: nil,
+            errorHandler: { _, error in
+                enumerationError.withLock { $0 = $0 ?? error }
+                return false
+            }
+        ) else {
+            throw PluginLoadError.dylibNotFound(bundleURL)
+        }
+        // The enumerator may hand back resolved paths (/private/var for /var), so compare
+        // resolved forms. Parents are resolved instead of the file so a link is not followed.
+        let basePath = bundleURL.resolvingSymlinksInPath().path + "/"
+        var found: [String] = []
+        for case let url as URL in enumerator {
+            let path = url.deletingLastPathComponent().resolvingSymlinksInPath().path + "/" + url.lastPathComponent
+            let relative = path.hasPrefix(basePath) ? String(path.dropFirst(basePath.count)) : url.lastPathComponent
+            // A followed link is judged by what it points at, since a link itself always carries
+            // execute bits.
+            switch try entryType(of: url, followLinks: followLinks) {
+            case .typeDirectory:
+                continue
+            case .typeRegular:
+                let target = followLinks ? url.resolvingSymlinksInPath() : url
+                if try isCode(named: url, contents: target) {
+                    found.append(relative)
+                }
+            default:
+                logger.error("Rejected bundle entry \(relative) in \(bundleURL.lastPathComponent)")
+                throw PluginLoadError.unsafeBundleEntry(relative)
+            }
+        }
+        if let error = enumerationError.withLock({ $0 }) {
+            throw PluginLoadError.unreadableBundle(error.localizedDescription)
+        }
+        return found.sorted()
+    }
+
+    private static let machOMagics: Set<[UInt8]> = [
+        [0xFE, 0xED, 0xFA, 0xCE], [0xCE, 0xFA, 0xED, 0xFE], // 32-bit
+        [0xFE, 0xED, 0xFA, 0xCF], [0xCF, 0xFA, 0xED, 0xFE], // 64-bit
+        [0xCA, 0xFE, 0xBA, 0xBE], [0xBE, 0xBA, 0xFE, 0xCA], // universal
+        [0xCA, 0xFE, 0xBA, 0xBF], [0xBF, 0xBA, 0xFE, 0xCA], // universal, 64-bit offsets
+    ]
+
+    /// `target` is a regular file. A file that cannot be inspected is an error, not harmless.
+    private static func isCode(named url: URL, contents target: URL) throws -> Bool {
+        if ["dylib", "so"].contains(url.pathExtension.lowercased()) {
+            return true
+        }
+        do {
+            let permissions = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
+            if let permissions, permissions & 0o111 != 0 {
+                return true
+            }
+            let handle = try FileHandle(forReadingFrom: target)
+            defer { try? handle.close() }
+            let magic = try handle.read(upToCount: 4).map { [UInt8]($0) } ?? []
+            return machOMagics.contains(magic)
+        } catch {
+            throw PluginLoadError.unreadableBundle("\(url.lastPathComponent): \(error.localizedDescription)")
+        }
     }
 }

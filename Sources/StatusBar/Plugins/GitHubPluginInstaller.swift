@@ -16,7 +16,6 @@ enum GitHubPluginError: Error, LocalizedError {
     case downloadFailed
     case extractionFailed(any Error)
     case manifestMissing
-    case incompatibleVersion(required: String, current: String)
     case untrustedDownloadURL(String)
     case rateLimited
     case zipSHA256Mismatch(expected: String, actual: String)
@@ -43,8 +42,6 @@ enum GitHubPluginError: Error, LocalizedError {
             "Failed to extract plugin: \(error.localizedDescription)"
         case .manifestMissing:
             "Downloaded plugin does not contain a valid manifest.json"
-        case let .incompatibleVersion(required, current):
-            "Plugin requires StatusBarKit \(required), but app has \(current)"
         case let .untrustedDownloadURL(url):
             "Download URL is not from a trusted GitHub domain: \(url)"
         case .rateLimited:
@@ -221,7 +218,7 @@ final class GitHubPluginInstaller {
         let (pluginBundle, tempDir) = try await extractAndValidate(zipData: zipData, assetName: assetName)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let manifest = try readAndValidateManifest(in: pluginBundle)
+        let manifest = try validateBundle(pluginBundle)
         let destURL = try placeBundle(pluginBundle, in: pluginsDirectory)
         let record = try registerRecord(
             manifest: manifest, destURL: destURL,
@@ -311,8 +308,10 @@ final class GitHubPluginInstaller {
         return bundle
     }
 
-    /// Read manifest.json from the plugin bundle and check version compatibility.
-    func readAndValidateManifest(in pluginBundle: URL) throws -> DylibPluginManifest {
+    /// Read manifest.json from the plugin bundle, check version compatibility, and check that
+    /// the bundle ships `plugin.dylib` and no other code. Uses the loader's checks so the
+    /// installer never places a bundle the loader would refuse.
+    func validateBundle(_ pluginBundle: URL) throws -> DylibPluginManifest {
         let manifestURL = pluginBundle.appendingPathComponent("manifest.json")
         guard FileManager.default.fileExists(atPath: manifestURL.path) else {
             logger.error("manifest.json not found in \(pluginBundle.lastPathComponent)")
@@ -332,20 +331,13 @@ final class GitHubPluginInstaller {
             throw error
         }
 
-        if let pluginVersion = SemanticVersion(manifest.statusBarKitVersion),
-           let hostVersion = SemanticVersion(statusBarKitVersion)
-        {
-            guard hostVersion.isCompatible(with: pluginVersion) else {
-                let required = manifest.statusBarKitVersion
-                logger.error(
-                    "Incompatible StatusBarKit for \(manifest.name): requires \(required), app has \(statusBarKitVersion)"
-                )
-                throw GitHubPluginError.incompatibleVersion(
-                    required: manifest.statusBarKitVersion,
-                    current: statusBarKitVersion
-                )
-            }
+        do {
+            try PluginBundleChecks.checkCompatibility(of: manifest)
+        } catch {
+            logger.error("Refusing \(manifest.name): \(error.localizedDescription)")
+            throw error
         }
+        _ = try PluginBundleChecks.dylibURL(in: pluginBundle, allowLegacyName: false)
 
         return manifest
     }
