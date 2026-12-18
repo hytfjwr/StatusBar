@@ -101,6 +101,8 @@ sbar plugins uninstall hytfjwr/statusbar-plugin-spotify
 
 Install resolves `--version` against GitHub releases (omit it to pick `latest`, or to preserve a pin already in `plugins.yml`), downloads the `.statusplugin.zip` asset, updates the manifest + lockfile, and hot-loads the dylib so the widget appears without restart. Uninstall reverses all of that.
 
+Plugins installed from GitHub are placed in `~/.config/statusbar/plugins/<plugin id>.statusplugin` (plugins installed earlier keep their folder). A bundle you put there yourself, such as a plugin's `make dev` build, may use any folder name; StatusBar registers it as a local plugin. Keep one copy of each plugin: a local copy of a plugin that is also installed from `plugins.yml` is not loaded (Preferences lists it under load errors), and installing a plugin from GitHub is refused while a local copy of it is in the folder. To try a development build of an installed plugin, uninstall the installed one first. A repository keeps one plugin id: an update whose release changes the plugin id is refused; uninstall the plugin and install it again.
+
 ### Plugin trust
 
 A plugin is a dynamic library loaded into StatusBar. It runs with your user account's access and with the privacy permissions you granted StatusBar. Install only plugins whose author you trust.

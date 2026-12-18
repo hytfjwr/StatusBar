@@ -9,7 +9,14 @@ struct GitHubPluginInstallerLimitsTests {
         _ client: FakePluginHTTPClient = FakePluginHTTPClient(),
         limits: PluginInstallLimits = .standard
     ) -> GitHubPluginInstaller {
-        GitHubPluginInstaller(client: client, limits: limits)
+        // These tests stop before anything is placed, so the plugins directory is never created.
+        let unused = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return GitHubPluginInstaller(
+            pluginsDirectory: unused,
+            store: PluginStore(registryURL: unused.appendingPathComponent("registry.json")),
+            client: client,
+            limits: limits
+        )
     }
 
     private func zip(_ files: [String: Data]) throws -> Data {

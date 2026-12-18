@@ -44,6 +44,7 @@ enum PluginLoadError: Error, LocalizedError {
     case unsafeBundleEntry(String)
     case unreadableBundle(String)
     case bundleNotAFolder(String)
+    case duplicateBundle(id: String, bundle: String, recordedBundle: String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -79,6 +80,9 @@ enum PluginLoadError: Error, LocalizedError {
             return "Could not read the plugin bundle: \(reason)"
         case let .bundleNotAFolder(name):
             return "The plugin bundle \(name) is a symbolic link or not a folder"
+        case let .duplicateBundle(id, bundle, recordedBundle):
+            return "plugins/\(bundle).statusplugin holds \(id), which is installed as plugins/\(recordedBundle)"
+                + ".statusplugin, so only that copy is used. Remove one of them."
         }
     }
 }
@@ -157,9 +161,17 @@ final class DylibPluginLoader {
 
         var results: [PluginLoadResult] = []
 
-        for bundleURL in contents where bundleURL.pathExtension == "statusplugin" {
+        // In name order, so which of two unregistered copies of one plugin gets registered does
+        // not depend on directory order.
+        let bundles = contents.filter { $0.pathExtension == "statusplugin" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for bundleURL in bundles {
             let bundleName = bundleURL.deletingPathExtension().lastPathComponent
             if let record = store.record(forBundleName: bundleName), !record.enabled {
+                continue
+            }
+            if let duplicate = duplicateOfRecordedBundle(bundleURL, store: store) {
+                results.append(duplicate)
                 continue
             }
             if let result = loadBundle(at: bundleURL, into: registry, store: store) {
@@ -198,6 +210,26 @@ final class DylibPluginLoader {
             logger.error("Unexpected error loading \(bundleURL.lastPathComponent): \(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// A folder without a record that holds the id of a plugin recorded in another folder: a copy
+    /// placed by hand (`make dev`) next to an installed plugin, or a second copy of one. Only the
+    /// recorded folder is used, so the copy is reported instead of loaded, and it never replaces
+    /// the recorded plugin's registry entry (or runs while that plugin is turned off).
+    private func duplicateOfRecordedBundle(_ bundleURL: URL, store: PluginStore) -> PluginLoadResult? {
+        let bundleName = bundleURL.deletingPathExtension().lastPathComponent
+        guard store.record(forBundleName: bundleName) == nil,
+              let manifest = try? readManifest(at: bundleURL.appendingPathComponent("manifest.json"), followLinks: false),
+              let recorded = store.record(forID: manifest.id),
+              recorded.bundleName != bundleName
+        else {
+            return nil
+        }
+        let error = PluginLoadError.duplicateBundle(
+            id: manifest.id, bundle: bundleName, recordedBundle: recorded.bundleName
+        )
+        logger.error("\(error.localizedDescription)")
+        return PluginLoadResult(manifest: manifest, error: error)
     }
 
     /// Sync or auto-register a plugin store record after successful loading.
