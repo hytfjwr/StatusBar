@@ -255,7 +255,7 @@ struct PluginDirectoryPermissionsTests {
         )
         let manager = PluginsManager(
             manifestStore: manifestStore, pluginStore: store,
-            installer: GitHubPluginInstaller(pluginsDirectory: plugins, store: store)
+            installer: GitHubPluginInstaller(pluginsDirectory: plugins, store: store), confirmer: FakeConfirmer()
         )
 
         #expect(throws: PluginDirectoryError.self) {

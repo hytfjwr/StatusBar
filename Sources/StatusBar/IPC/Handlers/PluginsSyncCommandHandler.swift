@@ -33,7 +33,7 @@ struct PluginsSyncCommandHandler: CommandHandling {
         let title = frozen ? "Plugin sync (frozen)" : "Plugin sync"
         ToastManager.shared.post(ToastRequest(
             title: title,
-            message: result.summary,
+            message: result.summaryWithFirstError,
             icon: result.hasErrors ? "exclamationmark.triangle" : "checkmark.circle",
             level: result.hasErrors ? .warning : .success,
             duration: result.hasErrors ? 8 : 4

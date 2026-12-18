@@ -18,7 +18,8 @@ struct PluginsSyncCommandHandlerTests {
                 lockURL: temp.url.appendingPathComponent("plugins-lock.yml")
             ),
             pluginStore: store,
-            installer: GitHubPluginInstaller.shared
+            installer: GitHubPluginInstaller.shared,
+            confirmer: FakeConfirmer()
         )
         let handler = PluginsSyncCommandHandler(manager: manager)
         let payload = try await handler.handle(.pluginsSync(frozen: false))

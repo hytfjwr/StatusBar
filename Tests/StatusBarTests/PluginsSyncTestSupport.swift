@@ -2,6 +2,8 @@ import Foundation
 @testable import StatusBar
 import StatusBarKit
 
+// MARK: - PluginsSyncEnv
+
 /// A `PluginsManager` wired to temp files, a temp plugins directory and a fake GitHub, so whole
 /// syncs and installs run without the network or the user's config.
 @MainActor
@@ -11,11 +13,13 @@ struct PluginsSyncEnv {
     let store: PluginStore
     let installer: GitHubPluginInstaller
     let client: FakePluginHTTPClient
+    let confirmer: FakeConfirmer
     let dir: URL
     let pluginsDirectory: URL
     let cleanup: @Sendable () -> Void
 
-    static func make() throws -> Self {
+    /// `confirm`: how the fake confirmation dialog answers (accepts by default).
+    static func make(confirm: Bool = true) throws -> Self {
         let temp = PluginTestSupport.makeTempDir()
         let pluginsDirectory = temp.url.appendingPathComponent("plugins")
         try FileManager.default.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
@@ -26,10 +30,13 @@ struct PluginsSyncEnv {
         let store = PluginStore(registryURL: pluginsDirectory.appendingPathComponent("registry.json"))
         let client = FakePluginHTTPClient()
         let installer = GitHubPluginInstaller(pluginsDirectory: pluginsDirectory, store: store, client: client)
-        let manager = PluginsManager(manifestStore: manifestStore, pluginStore: store, installer: installer)
+        let confirmer = FakeConfirmer(answer: confirm)
+        let manager = PluginsManager(
+            manifestStore: manifestStore, pluginStore: store, installer: installer, confirmer: confirmer
+        )
         return Self(
             manager: manager, manifestStore: manifestStore, store: store, installer: installer, client: client,
-            dir: temp.url, pluginsDirectory: pluginsDirectory, cleanup: temp.cleanup
+            confirmer: confirmer, dir: temp.url, pluginsDirectory: pluginsDirectory, cleanup: temp.cleanup
         )
     }
 
@@ -70,5 +77,26 @@ struct PluginsSyncEnv {
             source: source, resolvedVersion: version, pluginID: pluginID, bundleName: pluginID,
             assetURL: assetURL, zipSHA256: sha, resolvedAt: Date(timeIntervalSince1970: 1_700_000_000)
         )
+    }
+}
+
+// MARK: - FakeConfirmer
+
+/// Answers install confirmations without UI and records what it was asked.
+@MainActor
+final class FakeConfirmer: PluginInstallConfirming {
+    var answer: Bool
+    private(set) var requests: [PluginInstallConfirmation] = []
+    /// Runs while the "dialog" is open, e.g. to change files meanwhile.
+    var whileOpen: (@MainActor () throws -> Void)?
+
+    init(answer: Bool = false) {
+        self.answer = answer
+    }
+
+    func confirm(_ request: PluginInstallConfirmation) async -> Bool {
+        requests.append(request)
+        try? whileOpen?()
+        return answer
     }
 }

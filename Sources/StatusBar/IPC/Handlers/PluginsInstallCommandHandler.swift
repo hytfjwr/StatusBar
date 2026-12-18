@@ -9,6 +9,9 @@ private let logger = Logger(subsystem: "com.statusbar", category: "PluginsInstal
 @MainActor
 struct PluginsInstallCommandHandler: CommandHandling {
     let commandKey = "pluginsInstall"
+    /// Installs through the manager, so the request waits for the same confirmation dialog as
+    /// Preferences before any plugin code is placed or loaded.
+    var manager: PluginsManager = .shared
 
     func handle(_ command: IPCCommand) async throws -> IPCPayload {
         guard case let .pluginsInstall(source, version) = command else {
@@ -17,7 +20,6 @@ struct PluginsInstallCommandHandler: CommandHandling {
         // When the CLI omits --version, preserve any pre-existing pin in plugins.yml.
         // Otherwise `add()` would overwrite `version: 1.2.0` with `version: latest`,
         // silently undoing the user's pin on a routine reinstall.
-        let manager = PluginsManager.shared
         let resolvedVersion: String = if let version {
             version
         } else if let existing = manager.manifestStore.currentManifest.plugins.first(
