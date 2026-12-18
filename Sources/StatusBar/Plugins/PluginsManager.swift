@@ -118,6 +118,9 @@ final class PluginsManager {
         if manifestStore.manifestExists {
             return false
         }
+        // The registry lives in the plugins folder: while others can write to it (or could until
+        // just now), what it lists is not trusted enough to declare in plugins.yml.
+        try installer.checkPluginsDirectoryIfPresent()
         // PluginStore is loaded lazily by DylibPluginLoader; load it now so migration sees current state.
         do {
             try pluginStore.load()

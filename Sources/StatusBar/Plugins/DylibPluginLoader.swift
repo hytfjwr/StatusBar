@@ -45,6 +45,8 @@ enum PluginLoadError: Error, LocalizedError {
     case unreadableBundle(String)
     case bundleNotAFolder(String)
     case duplicateBundle(id: String, bundle: String, recordedBundle: String)
+    /// The bundle, its manifest or its dylib belongs to another user or others can write to it.
+    case unsafeOwnership(path: String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -80,9 +82,46 @@ enum PluginLoadError: Error, LocalizedError {
             return "Could not read the plugin bundle: \(reason)"
         case let .bundleNotAFolder(name):
             return "The plugin bundle \(name) is a symbolic link or not a folder"
+        case let .unsafeOwnership(path):
+            return "\(path) belongs to another user or other users can write to it, so the plugin was not loaded."
+                + " If you installed this plugin, run: chmod -R go-w on its folder, or reinstall it."
         case let .duplicateBundle(id, bundle, recordedBundle):
             return "plugins/\(bundle).statusplugin holds \(id), which is installed as plugins/\(recordedBundle)"
                 + ".statusplugin, so only that copy is used. Remove one of them."
+        }
+    }
+}
+
+// MARK: - PluginDirectoryError
+
+/// Why plugins are neither loaded from nor installed into the plugins directory.
+enum PluginDirectoryError: Error, LocalizedError {
+    case notADirectory(String)
+    case notOwnedByUser(String)
+    case writableByOthers(String, mode: Int)
+    case unreadable(String, String)
+    /// Others could write to the folder until the app removed their access just now.
+    case repaired(String)
+
+    var errorDescription: String? {
+        func redact(_ path: String) -> String {
+            path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
+        }
+        return switch self {
+        case let .notADirectory(path):
+            "\(redact(path)) is not a folder, so plugins are not loaded or installed."
+        case let .notOwnedByUser(path):
+            "\(redact(path)) belongs to another user, so plugins are not loaded or installed. "
+                + "Use a plugins folder that you own."
+        case let .writableByOthers(path, mode):
+            "Other users can write to \(redact(path)) (permissions \(String(mode & 0o777, radix: 8))), so plugins "
+                + "are not loaded or installed. Run: chmod go-w \(redact(path))"
+        case let .unreadable(path, reason):
+            "Could not check \(redact(path)), so plugins are not loaded or installed: \(reason)"
+        case let .repaired(path):
+            "Other users could write to \(redact(path)), so StatusBar removed their write access. Its plugins "
+                + "are not loaded or installed until StatusBar restarts: check that every plugin in the folder is "
+                + "one you installed, then restart StatusBar."
         }
     }
 }
@@ -169,15 +208,27 @@ final class DylibPluginLoader {
 
     /// Scan the plugins directory and load all valid .statusplugin bundles.
     func loadAll(into registry: WidgetRegistry) {
+        loadAll(into: registry, pluginsDirectory: pluginsDirectory, store: .shared)
+    }
+
+    /// `loadAll(into:)` for a given directory and registry; tests use their own.
+    func loadAll(into registry: WidgetRegistry, pluginsDirectory dir: URL, store: PluginStore) {
         let fm = FileManager.default
-        let dir = pluginsDirectory
+        loadResults = []
 
         guard fm.fileExists(atPath: dir.path) else {
             return
         }
+        do {
+            try Self.checkPluginsDirectory(dir)
+        } catch {
+            // Fail closed: whoever can write to the folder could have put code in it.
+            logger.error("Not loading plugins: \(error.localizedDescription)")
+            Self.postDeferredToast(title: "Plugins not loaded", message: error.localizedDescription)
+            return
+        }
         PluginUpdateBackups.removeLeftovers(in: dir)
 
-        let store = PluginStore.shared
         do {
             try store.load()
         } catch {
@@ -219,6 +270,32 @@ final class DylibPluginLoader {
         }
 
         loadResults = results
+        let unsafe = results.compactMap { result -> String? in
+            guard case let .unsafeOwnership(path) = result.error else {
+                return nil
+            }
+            return path
+        }
+        if !unsafe.isEmpty {
+            Self.postDeferredToast(
+                title: "Plugins not loaded",
+                message: "These belong to another user or others can write to them: \(unsafe.joined(separator: ", "))."
+                    + " If you installed them, run chmod -R go-w on their folders, or reinstall them."
+            )
+        }
+    }
+
+    /// Deferred: loadAll runs before the bar window that anchors the toast tray exists.
+    private static func postDeferredToast(title: String, message: String) {
+        Task { @MainActor in
+            ToastManager.shared.post(ToastRequest(
+                title: title,
+                message: message,
+                icon: "exclamationmark.shield",
+                level: .error,
+                duration: 12
+            ))
+        }
     }
 
     /// Load a single bundle during `loadAll`, syncing or registering the plugin store record.
@@ -306,6 +383,76 @@ final class DylibPluginLoader {
         }
     }
 
+    /// Plugins directories this process found writable by others and repaired.
+    nonisolated private static let repairedDirectories = Mutex<Set<String>>([])
+
+    /// Throw unless the plugins directory is safe to load code from: a directory (or a symbolic
+    /// link to one, as in a dotfiles setup) owned by the current user that no other user can
+    /// write to. A directory the app owns has group and world write removed first; a linked
+    /// directory is not changed, so it has to be fixed by hand. A directory that had to be
+    /// repaired is refused until the app restarts: until now others could add or change the
+    /// plugins in it, so its contents are not trusted silently; the error asks the user to check
+    /// them. Only the POSIX owner and mode bits are checked, not ACLs or the parent folders.
+    nonisolated static func checkPluginsDirectory(_ directory: URL) throws {
+        let key = directory.standardizedFileURL.path
+        if removeGroupAndWorldWrite(from: directory) {
+            repairedDirectories.withLock { _ = $0.insert(key) }
+        }
+        if repairedDirectories.withLock({ $0.contains(key) }) {
+            throw PluginDirectoryError.repaired(directory.path)
+        }
+        let fm = FileManager.default
+        var path = directory.path
+        do {
+            var attributes = try fm.attributesOfItem(atPath: path)
+            if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                path = directory.resolvingSymlinksInPath().path
+                attributes = try fm.attributesOfItem(atPath: path)
+            }
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw PluginDirectoryError.notADirectory(path)
+            }
+            guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+                throw PluginDirectoryError.notOwnedByUser(path)
+            }
+            let mode = attributes[.posixPermissions] as? Int ?? 0o777
+            guard mode & 0o022 == 0 else {
+                throw PluginDirectoryError.writableByOthers(path, mode: mode)
+            }
+        } catch let error as PluginDirectoryError {
+            throw error
+        } catch {
+            throw PluginDirectoryError.unreadable(path, error.localizedDescription)
+        }
+    }
+
+    /// Take group and world write access away from the plugins directory: anyone who can add a
+    /// dylib there gets code loaded into the app. Older versions (and `mkdir -p` in plugin
+    /// Makefiles) created it 0755 or looser. Only this directory, which the app creates, is
+    /// changed; ~/.config/statusbar belongs to the user. A symbolic link is left alone, since
+    /// changing it would change the directory it points to.
+    /// - Returns: True when the access was removed (the directory was writable by others).
+    @discardableResult
+    nonisolated static func removeGroupAndWorldWrite(from directory: URL) -> Bool {
+        let fm = FileManager.default
+        guard let attributes = try? fm.attributesOfItem(atPath: directory.path),
+              attributes[.type] as? FileAttributeType == .typeDirectory,
+              let mode = attributes[.posixPermissions] as? Int,
+              mode & 0o022 != 0
+        else {
+            return false
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: mode & ~0o022], ofItemAtPath: directory.path)
+            logger.info("Removed group/world write access from \(directory.lastPathComponent)")
+            return true
+        } catch {
+            // The check that follows refuses the directory.
+            logger.warning("Could not restrict \(directory.lastPathComponent): \(error.localizedDescription)")
+            return false
+        }
+    }
+
     // MARK: - Load Single
 
     /// Load a single plugin bundle and register its widgets.
@@ -314,6 +461,9 @@ final class DylibPluginLoader {
     /// success drops the previous version.
     @discardableResult
     func load(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+        // Every load from the plugins directory, not only the startup scan: turning a plugin on
+        // in Preferences loads it too.
+        try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
         let manifest: DylibPluginManifest
         do {
             manifest = try loadBundleContents(bundleURL: bundleURL, into: registry)
@@ -356,6 +506,7 @@ final class DylibPluginLoader {
         // Find the dylib. The manifest's own `sha256` is not checked: the plugin wrote it, so it
         // proves nothing about who built the dylib. Downloads are checked against plugins-lock.yml.
         let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true)
+        try PluginBundleChecks.checkOwnership(of: bundleURL, dylib: dylibURL)
 
         // dlopen
         guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -688,6 +839,28 @@ enum PluginBundleChecks {
             throw PluginLoadError.unexpectedCode(others)
         }
         throw PluginLoadError.dylibNotFound(bundleURL)
+    }
+
+    /// Throw unless the bundle folder, its manifest.json and its dylib belong to the current user
+    /// and no other user can write to them: anyone who can change them gets code run in the app.
+    /// The plugins directory itself is checked separately. Only the POSIX owner and mode bits are
+    /// checked, not ACLs.
+    static func checkOwnership(of bundleURL: URL, dylib dylibURL: URL) throws {
+        for url in [bundleURL, bundleURL.appendingPathComponent("manifest.json"), dylibURL] {
+            let attributes: [FileAttributeKey: Any]
+            do {
+                attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            } catch {
+                throw PluginLoadError.unreadableBundle("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+            let owner = (attributes[.ownerAccountID] as? NSNumber)?.uint32Value
+            let mode = attributes[.posixPermissions] as? Int ?? 0o777
+            guard owner == getuid(), mode & 0o022 == 0 else {
+                let name = bundleURL.lastPathComponent
+                let path = url == bundleURL ? name : "\(name)/\(url.lastPathComponent)"
+                throw PluginLoadError.unsafeOwnership(path: path)
+            }
+        }
     }
 
     /// Throw unless the bundle itself is a folder and not a symbolic link to one. Every other check
