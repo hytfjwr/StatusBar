@@ -198,6 +198,45 @@ struct PluginsManagerTests {
         #expect(b.pluginID == nil)
     }
 
+    // MARK: - Lock SHA pin
+
+    private func verify(version: String = "1.2.0", sha: String, against lockEntry: PluginsLockEntry?) throws {
+        try PluginsManager.verifyLockedZip(version: version, zipSHA256: sha, against: lockEntry)
+    }
+
+    private func lockEntry(version: String = "1.2.0", sha: String?) -> PluginsLockEntry {
+        PluginsLockEntry(
+            source: "github:user/a", resolvedVersion: version,
+            pluginID: "com.user.a", bundleName: "A",
+            assetURL: "https://objects.githubusercontent.com/x",
+            zipSHA256: sha,
+            resolvedAt: Date()
+        )
+    }
+
+    @Test("Locked version with a different zip SHA-256 is rejected")
+    func lockedVersionDifferentSHARejected() {
+        #expect(throws: PluginsManagerError.self) {
+            try verify(sha: "bbbb", against: lockEntry(sha: "aaaa"))
+        }
+    }
+
+    @Test("Locked version with the same zip SHA-256 passes, ignoring hex case and a v prefix")
+    func lockedVersionSameSHAPasses() throws {
+        try verify(sha: "aaaa", against: lockEntry(sha: "aaaa"))
+        try verify(sha: "aaaa", against: lockEntry(version: "v1.2.0", sha: "AAAA"))
+    }
+
+    @Test("A version the lock has no checksum for is trusted on first use")
+    func unlockedVersionsPass() throws {
+        // Not in the lock at all.
+        try verify(sha: "bbbb", against: nil)
+        // A new version of a locked plugin.
+        try verify(version: "1.3.0", sha: "bbbb", against: lockEntry(sha: "aaaa"))
+        // Migrated entry: version known, checksum not recorded yet.
+        try verify(sha: "bbbb", against: lockEntry(sha: nil))
+    }
+
     // MARK: - remove guards
 
     @Test("remove throws for unknown plugin ID")

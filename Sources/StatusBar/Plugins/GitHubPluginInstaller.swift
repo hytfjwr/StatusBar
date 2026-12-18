@@ -171,12 +171,19 @@ final class GitHubPluginInstaller {
 
     // MARK: - Install
 
-    /// Install a plugin from a GitHub repository URL.
+    /// Install a plugin from a GitHub repository.
     /// - Parameters:
-    ///   - urlString: A repository URL like `https://github.com/owner/repo`.
+    ///   - repository: The repository, as parsed from the plugins.yml source (not parsed again here).
     ///   - version: A specific release tag (e.g. `"1.2.0"`) or `nil` / `"latest"` for the latest release.
-    func install(from urlString: String, version: String? = nil) async throws -> InstallResult {
-        let (owner, repo) = try parseGitHubURL(urlString)
+    ///   - verifyZip: Gets the release version (no leading "v") and the SHA-256 of the downloaded
+    ///     zip right after the download, before the zip is written anywhere or extracted. Throwing
+    ///     aborts the install.
+    func install(
+        from repository: GitHubRepository,
+        version: String? = nil,
+        verifyZip: ((_ version: String, _ zipSHA256: String) throws -> Void)? = nil
+    ) async throws -> InstallResult {
+        let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Installing plugin from \(owner)/\(repo) (version: \(version ?? "latest"))")
 
         let release = try await resolveRelease(owner: owner, repo: repo, version: version)
@@ -191,8 +198,9 @@ final class GitHubPluginInstaller {
         let zipData = try await downloadAsset(url: asset.browserDownloadURL)
         logger.info("Downloaded \(asset.name) (\(zipData.count) bytes)")
         let zipSHA256 = Self.hexHash(of: zipData)
-
         let releaseVersion = Self.normalizeVersion(release.tagName)
+        try verifyZip?(releaseVersion, zipSHA256)
+
         let record = try await installFromZipData(
             zipData: zipData,
             assetName: asset.name,
@@ -207,12 +215,12 @@ final class GitHubPluginInstaller {
     /// Install (or re-install) a plugin using a lockfile entry. Downloads from the recorded
     /// asset URL and verifies the SHA-256 before placing the bundle on disk.
     func installFromLock(
-        sourceURL: String,
+        repository: GitHubRepository,
         assetURL: String,
         expectedSHA256: String,
         resolvedVersion: String
     ) async throws -> InstalledPluginRecord {
-        let (owner, repo) = try parseGitHubURL(sourceURL)
+        let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Restoring \(owner)/\(repo) @ \(resolvedVersion) from lockfile")
 
         let zipData = try await downloadAsset(url: assetURL)
@@ -489,71 +497,34 @@ final class GitHubPluginInstaller {
     /// Strip leading "v"/"V" prefix from version strings for consistent comparison.
     /// Both release tags ("v1.0.0") and manifest versions ("1.0.0" or "v1.0.0") are normalized.
     static func normalizeVersion(_ version: String) -> String {
-        version.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        // At most one leading "v": "vv1.2.3" and "1.2.3v" are not plain versions and must not
+        // turn into one.
+        version.hasPrefix("v") || version.hasPrefix("V") ? String(version.dropFirst()) : version
     }
 
-    /// Whether an update is available (strict greater-than to avoid treating downgrades as updates).
+    /// Whether an update is available: only when both versions are plain MAJOR.MINOR[.PATCH]
+    /// versions (after dropping a leading "v") and the latest is strictly greater. A version that
+    /// does not parse, such as "1.2.0-beta" or a date, cannot be ordered, so it is unknown and never
+    /// offered as an update (before, any difference counted as newer, so a downgrade or a
+    /// prerelease was offered).
     static func needsUpdate(installed: String, latestTag: String) -> Bool {
-        let installedNorm = normalizeVersion(installed)
-        let latestNorm = normalizeVersion(latestTag)
-        if let installedVer = SemanticVersion(installedNorm),
-           let latestVer = SemanticVersion(latestNorm)
-        {
-            return latestVer > installedVer
+        guard let installedVersion = PluginBundleChecks.parseVersion(normalizeVersion(installed)),
+              let latestVersion = PluginBundleChecks.parseVersion(normalizeVersion(latestTag))
+        else {
+            return false
         }
-        // Fallback to string comparison for non-semver versions
-        return latestNorm != installedNorm
+        return latestVersion > installedVersion
     }
 
     // MARK: - Private
 
-    /// GitHub owner/repo name pattern: must start with alphanumeric, rest allows hyphens, dots, underscores.
-    /// Rejects "." and ".." (path traversal).
-    private static let ownerRepoPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
-
+    /// Parse a GitHub address the user typed or a registry record keeps (see
+    /// `GitHubRepository.init(url:)`).
     func parseGitHubURL(_ urlString: String) throws -> (owner: String, repo: String) {
-        // Handle formats:
-        //   https://github.com/owner/repo
-        //   https://github.com/owner/repo.git
-        //   github.com/owner/repo
-        //   owner/repo
-        var cleaned = urlString
-
-        if let components = URLComponents(string: urlString), components.scheme != nil {
-            guard let host = components.host, host == "github.com" else {
-                throw GitHubPluginError.invalidURL(urlString)
-            }
-            cleaned = components.path
-            if cleaned.hasPrefix("/") {
-                cleaned = String(cleaned.dropFirst())
-            }
-        } else if cleaned.hasPrefix("github.com/") {
-            cleaned = String(cleaned.dropFirst("github.com/".count))
-        }
-
-        if cleaned.hasSuffix(".git") {
-            cleaned = String(cleaned.dropLast(4))
-        }
-        // Remove trailing slash
-        if cleaned.hasSuffix("/") {
-            cleaned = String(cleaned.dropLast())
-        }
-
-        let parts = cleaned.split(separator: "/")
-        guard parts.count >= 2 else {
+        guard let repository = GitHubRepository(url: urlString) else {
             throw GitHubPluginError.invalidURL(urlString)
         }
-
-        let owner = String(parts[0])
-        let repo = String(parts[1])
-
-        guard owner.wholeMatch(of: Self.ownerRepoPattern) != nil,
-              repo.wholeMatch(of: Self.ownerRepoPattern) != nil
-        else {
-            throw GitHubPluginError.invalidURL(urlString)
-        }
-
-        return (owner: owner, repo: repo)
+        return (repository.owner, repository.repo)
     }
 
     /// Resolve the latest release tag (normalized — no `v` prefix) without downloading the asset.
@@ -855,15 +826,41 @@ extension GitHubPluginInstaller {
         return name
     }
 
+    /// Whether `plugins/<bundleName>.statusplugin` is in place and holds `pluginID` in a bundle the
+    /// loader would accept, judged without running it: the loader's manifest field, StatusBarKit
+    /// compatibility, dylib and ownership checks. A sync only skips a plugin whose bundle passes.
+    func installedBundleIsIntact(bundleName: String, pluginID: String) -> Bool {
+        let bundle = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
+        guard let manifest = Self.installedManifest(inBundle: bundle), manifest.id == pluginID else {
+            return false
+        }
+        do {
+            try DylibPluginLoader.shared.validateManifestFields(manifest)
+            try PluginBundleChecks.checkCompatibility(of: manifest)
+            let dylib = try PluginBundleChecks.dylibURL(in: bundle, allowLegacyName: true)
+            try PluginBundleChecks.checkOwnership(of: bundle, dylib: dylib)
+            return true
+        } catch {
+            logger.warning("Installed \(bundleName).statusplugin would not load: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// The id in a bundle's manifest.json, or nil when it cannot be read.
     private static func manifestID(inBundle bundle: URL) -> String? {
+        installedManifest(inBundle: bundle)?.id
+    }
+
+    /// A bundle's manifest.json, or nil when the bundle is not a folder or the manifest cannot be
+    /// read (it is read only when it is a regular file).
+    private static func installedManifest(inBundle bundle: URL) -> DylibPluginManifest? {
         let manifestURL = bundle.appendingPathComponent("manifest.json")
         guard (try? PluginBundleChecks.requireBundleFolder(bundle)) != nil,
               (try? PluginBundleChecks.requireRegularFile(manifestURL, followLinks: false)) != nil
         else {
             return nil
         }
-        return try? JSONDecoder().decode(DylibPluginManifest.self, from: Data(contentsOf: manifestURL)).id
+        return try? JSONDecoder().decode(DylibPluginManifest.self, from: Data(contentsOf: manifestURL))
     }
 }
 

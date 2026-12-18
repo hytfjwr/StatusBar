@@ -26,46 +26,32 @@ struct PluginsManifestEntry: Codable, Equatable {
     /// `"1.2.0"` (exact) or `"latest"`.
     var version: String
 
-    /// True when both halves of `owner/repo` start alphanumeric and only use `[A-Za-z0-9._-]` —
-    /// matches `GitHubPluginInstaller.parseGitHubURL` and rejects `.`/`..` (path traversal).
-    private static func validateOwnerRepo(owner: Substring, repo: Substring) -> Bool {
-        let pattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
-        return owner.wholeMatch(of: pattern) != nil && repo.wholeMatch(of: pattern) != nil
-    }
-
-    /// Parse `github:owner/repo` into the (owner, repo) tuple. Returns nil for malformed entries.
-    func parseGitHubSource() -> (owner: String, repo: String)? {
-        guard source.hasPrefix("github:") else {
-            return nil
-        }
-        let path = source.dropFirst("github:".count)
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, Self.validateOwnerRepo(owner: parts[0], repo: parts[1]) else {
-            return nil
-        }
-        return (String(parts[0]), String(parts[1]))
+    /// The repository `github:owner/repo` names (a trailing `.git` dropped once). Nil for a
+    /// malformed source, including one that still ends in `.git` after that.
+    func parseGitHubSource() -> GitHubRepository? {
+        GitHubRepository(source: source)
     }
 
     /// Convert a "https://github.com/owner/repo" URL into the `github:owner/repo` form used by plugins.yml.
     /// Inverse of `parseGitHubSource()`.
     static func source(fromGitHubURL url: String?) -> String? {
-        guard let url else {
-            return nil
-        }
-        let prefix = "https://github.com/"
-        guard url.hasPrefix(prefix) else {
-            return nil
-        }
-        let path = url.dropFirst(prefix.count)
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count >= 2, validateOwnerRepo(owner: parts[0], repo: parts[1]) else {
-            return nil
-        }
-        return "github:\(parts[0])/\(parts[1])"
+        url.flatMap(GitHubRepository.init(url:))?.source
     }
 
     var isLatest: Bool {
         version == "latest"
+    }
+
+    /// The form sources are compared in everywhere: `GitHubRepository.key`. GitHub owner and
+    /// repository names are case-insensitive, so `github:Alice/Weather`, `github:alice/weather`
+    /// and `github:alice/weather.git` are one plugin and share one pin. A malformed source
+    /// (refused before a sync or install changes anything) is compared as written, in lowercase.
+    static func sourceKey(_ source: String) -> String {
+        GitHubRepository(source: source)?.key ?? source.lowercased()
+    }
+
+    var sourceKey: String {
+        Self.sourceKey(source)
     }
 }
 
@@ -83,6 +69,12 @@ struct PluginsLock: Codable, Equatable {
     }
 
     static let empty = Self()
+
+    /// The entry for `source`, compared as `PluginsManifestEntry.sourceKey`.
+    func entry(forSource source: String) -> PluginsLockEntry? {
+        let key = PluginsManifestEntry.sourceKey(source)
+        return plugins.first { $0.sourceKey == key }
+    }
 }
 
 // MARK: - PluginsLockEntry
@@ -103,6 +95,10 @@ struct PluginsLockEntry: Codable, Equatable {
     var zipSHA256: String?
     /// When this lock entry was resolved.
     var resolvedAt: Date
+
+    var sourceKey: String {
+        PluginsManifestEntry.sourceKey(source)
+    }
 }
 
 // MARK: - PluginsManifestStore

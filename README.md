@@ -81,14 +81,14 @@ StatusBar supports third-party plugins distributed as `.statusplugin.zip` archiv
 
 Plugin state lives in two YAML files alongside `config.yml`:
 
-- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. It holds no secrets, so it can live in your dotfiles, but it decides which code StatusBar downloads and runs: review changes to it as you would a script, and prefer exact versions over `latest` for repositories you do not control.
-- **`~/.config/statusbar/plugins-lock.yml`** — resolved snapshot. Auto-generated and updated by sync; records the exact tag, asset URL, and zip SHA-256 needed to reinstall the same versions on another machine.
+- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. Sources are compared without case and without a trailing `.git`, so `github:Owner/Repo.git` names the same plugin as `github:owner/repo`; only one `.git` is dropped, and a source that does not parse (such as `github:owner/repo.git.git`), in plugins.yml or plugins-lock.yml, stops a sync before anything changes. It holds no secrets, so it can live in your dotfiles, but it decides which code StatusBar downloads and runs: review changes to it as you would a script, and prefer exact versions over `latest` for repositories you do not control.
+- **`~/.config/statusbar/plugins-lock.yml`** — resolved snapshot. Auto-generated and updated by sync; records the resolved version, asset URL, and zip SHA-256 needed to reinstall the same versions on another machine. Versions are recorded without a leading `v` (release `v1.2.0` is recorded as `1.2.0`), not as the exact tag. Entries created when `plugins.yml` was first generated from installed plugins have no asset URL or checksum until the next regular sync records them.
 
 GUI install/uninstall, manual edits, `sbar plugins install/uninstall`, and `sbar plugins sync` all update the same files. A "Sync Plugins" button in Preferences (and `sbar plugins sync`) reconciles the manifest with what's installed: missing plugins are downloaded, declared updates applied, and plugins removed from `plugins.yml` are auto-uninstalled.
 
-Run `sbar plugins sync --frozen` to install the versions recorded in the lockfile instead of resolving them — useful for restoring a known-good environment. It does not look up releases or `latest` through the GitHub API and ignores the versions in `plugins.yml`. For each entry, if StatusBar's list of installed plugins already has the locked version, the plugin is left alone: nothing is re-downloaded or re-checked, even if its files are no longer on disk. Otherwise the plugin is downloaded from the asset URL recorded in the lockfile (still a GitHub download) and refused if its zip SHA-256 differs from the recorded one. An entry with no complete lockfile record fails. As in a regular sync, plugins installed from GitHub that are not in `plugins.yml` are uninstalled; local plugins (bundles placed in the plugins folder directly, such as a plugin's `make dev` build) are never removed by sync.
+Run `sbar plugins sync --frozen` to install the versions recorded in the lockfile instead of resolving them — useful for restoring a known-good environment. It does not look up releases or `latest` through the GitHub API and ignores the versions in `plugins.yml`. For each entry, a plugin is left alone only when it is installed from the same source at the locked version and its folder is in place, holds the locked plugin id, and passes the checks the loader runs before loading (manifest, StatusBarKit compatibility, dylib, owner and permissions). A local plugin never counts as the locked one. Otherwise the plugin is downloaded from the asset URL recorded in the lockfile (still a GitHub download) and refused if its zip SHA-256 differs from the recorded one. A regular sync skips a plugin the same way. An entry with no complete lockfile record fails. As in a regular sync, plugins installed from GitHub that are not in `plugins.yml` are uninstalled; local plugins (bundles placed in the plugins folder directly, such as a plugin's `make dev` build) are never removed by sync.
 
-`--frozen` is not a guarantee that nothing unpinned is installed: if another sync (from Preferences, or `sbar plugins sync` without `--frozen`) is already running, the frozen request joins it and gets its result, so that sync may resolve and download unpinned versions while the notification still says "Plugin sync (frozen)". Like a regular sync, the command returns at once and reports the result as a notification.
+A frozen request never joins a regular sync that is already running (or the other way round): it waits for it and then runs on its own. Like a regular sync, the command returns at once and reports the result as a notification.
 
 From the CLI:
 
@@ -111,7 +111,7 @@ What StatusBar checks today (v0.20.4):
 
 - Plugin zips are downloaded over HTTPS from GitHub releases.
 - Plugins are loaded only from a plugins folder that you own and no other user can write to, and each plugin's folder, `manifest.json` and `plugin.dylib` must be yours and not writable by others either. If the plugins folder was writable by others, StatusBar removes that access and loads nothing until you have checked the plugins in it and restarted. Only owner and permission bits are checked, not ACLs or the folders above it.
-- `plugins-lock.yml` records the SHA-256 of each downloaded zip. Only `sbar plugins sync --frozen` compares a download with it; a regular sync, `sbar plugins install` and the Preferences UI install whatever the release currently serves and record its hash.
+- `plugins-lock.yml` records the SHA-256 of each downloaded zip. Every sync, `sbar plugins install` and the Preferences UI compare a download of a version the lockfile already records with that hash, before unpacking it, and refuse a different file. A version the lockfile has not seen yet is trusted on first use and its hash recorded.
 - Plugins are not signature-checked, and installing or updating one does not ask for confirmation. A `sha256` in a plugin's own `manifest.json` only detects a damaged dylib: it ships in the same archive, so it says nothing about who made it.
 
 Planned, not yet released:
@@ -379,7 +379,7 @@ sbar toast --title "Error" --level error --action-label "Open Logs" --action "op
 sbar plugins list
 sbar plugins list --json
 sbar plugins sync
-sbar plugins sync --frozen                # install strictly from plugins-lock.yml, no network resolution
+sbar plugins sync --frozen                # install the versions in plugins-lock.yml without looking up releases (may download recorded assets)
 sbar plugins install owner/repo           # accepts owner/repo, github:owner/repo, or https URL
 sbar plugins install owner/repo --version 1.2.0
 sbar plugins install owner/repo --json    # emit InstalledPluginDTO for scripts
