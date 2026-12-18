@@ -159,6 +159,91 @@ struct PluginsManifestStoreTests {
         }
     }
 
+    @Test("Unparseable plugins.yml at startup is kept and blocks writes until it reloads")
+    func corruptManifestAtLoadBlocksWrites() throws {
+        let (store, dir, cleanup) = makeTempStore()
+        defer { cleanup() }
+        let manifestURL = dir.appendingPathComponent("plugins.yml")
+        let corrupt = "plugins: [not-a-list"
+        try Data(corrupt.utf8).write(to: manifestURL)
+
+        store.load()
+
+        #expect(store.manifestLoadError != nil)
+        #expect(throws: PluginsManifestError.self) {
+            try store.saveManifest(PluginsManifest(plugins: []))
+        }
+        #expect(try String(contentsOf: manifestURL, encoding: .utf8) == corrupt)
+
+        // Once the user fixes the file, a reload lifts the block.
+        try Data("plugins: []".utf8).write(to: manifestURL)
+        try store.reload()
+        #expect(store.manifestLoadError == nil)
+        try store.saveManifest(PluginsManifest(plugins: [
+            PluginsManifestEntry(source: "github:a/b", version: "1.0.0"),
+        ]))
+    }
+
+    @Test("Unparseable plugins-lock.yml at startup is kept and blocks writes until it reads again")
+    func corruptLockAtLoadBlocksWrites() throws {
+        let (store, dir, cleanup) = makeTempStore()
+        defer { cleanup() }
+        let lockURL = dir.appendingPathComponent("plugins-lock.yml")
+        let corrupt = "plugins: [not-a-list"
+        try Data(corrupt.utf8).write(to: lockURL)
+
+        store.load()
+
+        #expect(store.lockLoadError != nil)
+        #expect(throws: PluginsManifestError.self) {
+            try store.saveLock(PluginsLock())
+        }
+        #expect(throws: PluginsManifestError.self) {
+            try store.saveManifest(PluginsManifest())
+        }
+        #expect(try String(contentsOf: lockURL, encoding: .utf8) == corrupt)
+
+        // Once the user fixes the file, the next attempt reads it and goes ahead.
+        let fixed = PluginsLock(plugins: [
+            PluginsLockEntry(
+                source: "github:a/b", resolvedVersion: "1.0.0",
+                pluginID: "com.a.b", bundleName: "B",
+                assetURL: nil, zipSHA256: "deadbeef",
+                resolvedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+        ])
+        try Data(YAMLEncoder().encode(fixed).utf8).write(to: lockURL)
+        try store.ensureReadable()
+        #expect(store.lockLoadError == nil)
+        #expect(store.currentLock == fixed)
+        try store.saveLock(fixed)
+    }
+
+    @Test("plugins-lock.yml over the size cap is not parsed and blocks writes")
+    func oversizedLockIgnored() throws {
+        let (store, dir, cleanup) = makeTempStore()
+        defer { cleanup() }
+        let lock = PluginsLock(plugins: [
+            PluginsLockEntry(
+                source: "github:a/b", resolvedVersion: "1.0.0",
+                pluginID: "com.a.b", bundleName: "B",
+                assetURL: nil, zipSHA256: nil,
+                resolvedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+        ])
+        // A valid lock padded past 256 KB with a YAML comment: only the size cap rejects it.
+        let padding = "# " + String(repeating: "x", count: 262_144) + "\n"
+        let yaml = try padding + YAMLEncoder().encode(lock)
+        try Data(yaml.utf8).write(to: dir.appendingPathComponent("plugins-lock.yml"))
+
+        store.load()
+
+        #expect(store.currentLock == .empty)
+        #expect(throws: PluginsManifestError.self) {
+            try store.saveLock(lock)
+        }
+    }
+
     @Test("Save creates parent directory if missing")
     func saveCreatesDirectory() throws {
         let dir = FileManager.default.temporaryDirectory

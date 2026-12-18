@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OSLog
 import Yams
@@ -113,21 +114,36 @@ final class PluginsManifestStore {
 
     /// Last successfully loaded manifest. Defaults to empty when no file exists.
     private(set) var currentManifest: PluginsManifest = .empty
+    /// Whether `currentManifest` was read from a plugins.yml that declares its plugins, even as
+    /// `plugins: []`. False when the file is missing or blank: then the empty manifest is only a
+    /// stand-in, and a sync must not take it as "remove every plugin".
+    private(set) var manifestDeclared = false
     /// Last successfully loaded lock. Defaults to empty when no file exists.
     private(set) var currentLock: PluginsLock = .empty
+    /// Why plugins.yml could not be read at startup. While set, `currentManifest` is a stand-in
+    /// (empty), so nothing may be synced or written; a successful `reload()` clears it.
+    private(set) var manifestLoadError: (any Error)?
+    /// Why plugins-lock.yml could not be read at startup. While set, `currentLock` is a stand-in
+    /// (empty): a sync would record fresh checksums over the pinned ones. `ensureReadable()`
+    /// clears it once the file reads again.
+    private(set) var lockLoadError: (any Error)?
 
     let manifestURL: URL
     let lockURL: URL
 
-    /// Manifest size cap — large enough for hundreds of entries, small enough to reject billion-laughs attacks.
-    private static let maxManifestFileSize: UInt64 = 262_144 // 256 KB
+    /// Size cap for plugins.yml and plugins-lock.yml — large enough for hundreds of entries,
+    /// small enough to reject billion-laughs attacks.
+    private static let maxFileSize: UInt64 = 262_144 // 256 KB
 
     private var fsSource: DispatchSourceFileSystemObject?
     private var fsDebounceTask: Task<Void, Never>?
-    private var lastKnownManifestModDate: Date?
+    /// plugins.yml as last read or written by the app. The watcher reports an edit only when the
+    /// file differs from this, so the app's own writes are ignored however long they take, and an
+    /// edit made right after one of them is still noticed.
+    private var lastKnownManifestRevision: FileRevision?
 
-    private var lastWriteTime: Date?
-    private let writeGracePeriod: TimeInterval = 0.5
+    /// Both files as they were when the running mutation read them (see `beginMutation()`).
+    private var mutationBaseline: (manifest: FileRevision?, lock: FileRevision?)?
 
     /// On-edit callback used by `PluginsManager` to surface a toast.
     var onExternalEdit: (@MainActor () -> Void)?
@@ -147,103 +163,229 @@ final class PluginsManifestStore {
 
     // MARK: - Existence
 
+    /// True also when it cannot be told whether the file exists, so nothing is created over it.
     var manifestExists: Bool {
-        FileManager.default.fileExists(atPath: manifestURL.path)
+        (try? Self.fileExists(manifestURL)) ?? true
     }
 
     var lockExists: Bool {
-        FileManager.default.fileExists(atPath: lockURL.path)
+        (try? Self.fileExists(lockURL)) ?? true
+    }
+
+    /// Whether `url` exists. Only a missing file (ENOENT) counts as absent: a lookup that fails
+    /// (no permission on the folder) or a symbolic link to a missing file (a dotfiles link whose
+    /// target moved) throws, so it is never read as an empty file.
+    nonisolated static func fileExists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if stat(url.path, &info) == 0 {
+            return true
+        }
+        let code = errno
+        if code == ENOENT {
+            guard lstat(url.path, &info) == 0 else {
+                return false
+            }
+            throw PluginsManifestError.missingLinkTarget(url.lastPathComponent)
+        }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 
     // MARK: - Load
 
     /// Initial load called once from bootstrap. Missing or unparseable files yield empty defaults so
-    /// the app can keep running; a malformed plugins.yml at startup is treated as no manifest at all
-    /// (the user can fix the file and trigger a sync).
+    /// the app can keep running. An unreadable file is kept as is and recorded in
+    /// `manifestLoadError` / `lockLoadError`: syncing against an empty stand-in manifest would
+    /// uninstall every plugin, and against an empty lock would drop every checksum pin.
     func load() {
         do {
-            currentManifest = try loadManifestFromDisk()
+            try adopt(loadManifestFromDisk())
+            manifestLoadError = nil
         } catch {
-            logger.error("Failed to load plugins.yml — using empty manifest: \(error.localizedDescription)")
+            logger.error("Failed to load plugins.yml — sync is paused until it loads: \(error.localizedDescription)")
             currentManifest = .empty
+            manifestLoadError = error
         }
         do {
-            currentLock = try loadLockFromDisk()
+            currentLock = try loadLockFromDisk().lock
+            lockLoadError = nil
         } catch {
-            logger.error("Failed to load plugins-lock.yml — using empty lock: \(error.localizedDescription)")
+            logger.error("Failed to load plugins-lock.yml — sync is paused until it loads: \(error.localizedDescription)")
             currentLock = .empty
-        }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: manifestURL.path),
-           let modDate = attrs[.modificationDate] as? Date
-        {
-            lastKnownManifestModDate = modDate
+            lockLoadError = error
         }
     }
 
-    /// Re-read plugins.yml after an external edit. Throws on parse error so the caller can preserve
-    /// the previously valid in-memory manifest rather than silently degrading to empty (which would
-    /// cause `sync()` to drift-uninstall every managed plugin).
+    /// Re-read plugins.yml after an external edit. Throws on parse error; the previously valid
+    /// in-memory manifest stays for display, but the failure is recorded in `manifestLoadError`,
+    /// so nothing is synced, installed or removed until the file reads again.
     func reload() throws {
-        currentManifest = try loadManifestFromDisk()
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: manifestURL.path),
-           let modDate = attrs[.modificationDate] as? Date
-        {
-            lastKnownManifestModDate = modDate
+        do {
+            try adopt(loadManifestFromDisk())
+            manifestLoadError = nil
+        } catch {
+            manifestLoadError = error
+            throw error
         }
     }
 
-    private func loadManifestFromDisk() throws -> PluginsManifest {
-        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
-            return .empty
+    /// plugins.yml as read from disk. `declared` is false when the file is missing or blank (see
+    /// `manifestDeclared`).
+    private struct LoadedManifest {
+        let manifest: PluginsManifest
+        let declared: Bool
+        let revision: FileRevision?
+    }
+
+    private func loadManifestFromDisk() throws -> LoadedManifest {
+        let (yaml, revision) = try readYAML(at: manifestURL)
+        guard let yaml else {
+            return LoadedManifest(manifest: .empty, declared: false, revision: revision)
         }
-        let attrs = try FileManager.default.attributesOfItem(atPath: manifestURL.path)
+        return try LoadedManifest(
+            manifest: YAMLDecoder().decode(PluginsManifest.self, from: yaml), declared: true, revision: revision
+        )
+    }
+
+    private func adopt(_ loaded: LoadedManifest) {
+        currentManifest = loaded.manifest
+        manifestDeclared = loaded.declared
+        lastKnownManifestRevision = loaded.revision
+    }
+
+    private func loadLockFromDisk() throws -> (lock: PluginsLock, revision: FileRevision?) {
+        let (yaml, revision) = try readYAML(at: lockURL)
+        guard let yaml else {
+            return (.empty, revision)
+        }
+        return try (YAMLDecoder().decode(PluginsLock.self, from: yaml), revision)
+    }
+
+    /// File contents within the size cap (nil when the file is missing or blank), and the revision
+    /// they were read at (nil when the file is missing).
+    private func readYAML(at url: URL) throws -> (yaml: String?, revision: FileRevision?) {
+        guard try Self.fileExists(url) else {
+            return (nil, nil)
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let size = attrs[.size] as? UInt64 ?? 0
-        guard size <= Self.maxManifestFileSize else {
-            throw PluginsManifestError.fileTooLarge
+        guard size <= Self.maxFileSize else {
+            throw PluginsManifestError.fileTooLarge(url.lastPathComponent)
         }
-        let data = try Data(contentsOf: manifestURL)
-        let yaml = String(data: data, encoding: .utf8) ?? ""
+        let data = try Data(contentsOf: url)
+        let revision = FileRevision(data: data, modificationDate: attrs[.modificationDate] as? Date)
+        // Decoding with replacement characters would turn a damaged file into a different one
+        // that parses, and a sync or save would then act on (and write back) the damaged text.
+        guard let yaml = String(data: data, encoding: .utf8) else {
+            throw PluginsManifestError.invalidEncoding(url.lastPathComponent)
+        }
         if yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .empty
+            return (nil, revision)
         }
-        return try YAMLDecoder().decode(PluginsManifest.self, from: yaml)
+        return (yaml, revision)
     }
 
-    private func loadLockFromDisk() throws -> PluginsLock {
-        guard FileManager.default.fileExists(atPath: lockURL.path) else {
-            return .empty
+    /// Throws while plugins.yml or plugins-lock.yml could not be read, so nothing acts on an empty
+    /// or stale stand-in. A file with a recorded failure is read again here: once the user fixes
+    /// (or deletes) it, the next attempt goes ahead.
+    func ensureReadable() throws {
+        if manifestLoadError != nil {
+            do {
+                try adopt(loadManifestFromDisk())
+                manifestLoadError = nil
+            } catch {
+                manifestLoadError = error
+                throw PluginsManifestError.unreadable(file: manifestURL.lastPathComponent, reason: error.localizedDescription)
+            }
         }
-        let data = try Data(contentsOf: lockURL)
-        let yaml = String(data: data, encoding: .utf8) ?? ""
-        if yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .empty
+        if lockLoadError != nil {
+            do {
+                currentLock = try loadLockFromDisk().lock
+                lockLoadError = nil
+            } catch {
+                lockLoadError = error
+                throw PluginsManifestError.unreadable(file: lockURL.lastPathComponent, reason: error.localizedDescription)
+            }
         }
-        return try YAMLDecoder().decode(PluginsLock.self, from: yaml)
+    }
+
+    // MARK: - Mutations
+
+    /// Start a sync, install or removal: read both files from disk again, so an edit or damage
+    /// since they were last read is acted on (or refused) rather than a stale copy, and remember
+    /// their revisions. Until `endMutation()`, every save, and `ensureUnchanged()`, refuses to go
+    /// on when either file changed on disk in the meantime.
+    func beginMutation() throws {
+        do {
+            let loaded = try loadManifestFromDisk()
+            currentManifest = loaded.manifest
+            manifestDeclared = loaded.declared
+            manifestLoadError = nil
+            mutationBaseline = (manifest: loaded.revision, lock: nil)
+        } catch {
+            manifestLoadError = error
+            throw PluginsManifestError.unreadable(file: manifestURL.lastPathComponent, reason: error.localizedDescription)
+        }
+        do {
+            let (lock, revision) = try loadLockFromDisk()
+            currentLock = lock
+            lockLoadError = nil
+            mutationBaseline?.lock = revision
+        } catch {
+            lockLoadError = error
+            mutationBaseline = nil
+            throw PluginsManifestError.unreadable(file: lockURL.lastPathComponent, reason: error.localizedDescription)
+        }
+    }
+
+    func endMutation() {
+        mutationBaseline = nil
+    }
+
+    /// Throws when plugins.yml or plugins-lock.yml changed on disk since `beginMutation()` (by
+    /// anything but this store's own saves). Called before each step that changes installed
+    /// plugins or writes a file, so a mutation never acts on, or overwrites, an edit it did not see.
+    func ensureUnchanged() throws {
+        guard let baseline = mutationBaseline else {
+            return
+        }
+        if try FileRevision.current(of: manifestURL) != baseline.manifest {
+            throw PluginsManifestError.changedDuringOperation(manifestURL.lastPathComponent)
+        }
+        if try FileRevision.current(of: lockURL) != baseline.lock {
+            throw PluginsManifestError.changedDuringOperation(lockURL.lastPathComponent)
+        }
     }
 
     // MARK: - Save
 
     /// Persist a manifest and update `currentManifest` on success.
     func saveManifest(_ manifest: PluginsManifest) throws {
-        try ensureParentDirectoryExists(for: manifestURL)
-        lastWriteTime = Date()
-        let yaml = try YAMLEncoder().encode(manifest)
-        try Data(yaml.utf8).write(to: manifestURL, options: .atomic)
+        try ensureReadable()
+        try ensureUnchanged()
+        let revision = try write(YAMLEncoder().encode(manifest), to: manifestURL)
         currentManifest = manifest
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: manifestURL.path),
-           let modDate = attrs[.modificationDate] as? Date
-        {
-            lastKnownManifestModDate = modDate
-        }
+        manifestDeclared = true
+        lastKnownManifestRevision = revision
+        mutationBaseline?.manifest = revision
     }
 
     /// Persist a lock file and update `currentLock` on success.
     func saveLock(_ lock: PluginsLock) throws {
-        try ensureParentDirectoryExists(for: lockURL)
-        lastWriteTime = Date()
-        let yaml = try YAMLEncoder().encode(lock)
-        try Data(yaml.utf8).write(to: lockURL, options: .atomic)
+        try ensureReadable()
+        try ensureUnchanged()
+        let revision = try write(YAMLEncoder().encode(lock), to: lockURL)
         currentLock = lock
+        mutationBaseline?.lock = revision
+    }
+
+    /// Write atomically and return the revision of what was written. The hash is of the bytes
+    /// written, so an edit landing right after the write still counts as a change.
+    private func write(_ yaml: String, to url: URL) throws -> FileRevision {
+        try ensureParentDirectoryExists(for: url)
+        let data = Data(yaml.utf8)
+        try data.write(to: url, options: .atomic)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return FileRevision(data: data, modificationDate: attrs?[.modificationDate] as? Date)
     }
 
     private func ensureParentDirectoryExists(for url: URL) throws {
@@ -301,37 +443,69 @@ final class PluginsManifestStore {
         }
     }
 
-    private func checkManifestChanged() {
-        // Ignore events shortly after our own writes (the grace window prevents echoes).
-        if let lastWrite = lastWriteTime, Date().timeIntervalSince(lastWrite) < writeGracePeriod {
-            return
-        }
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: manifestURL.path),
-              let modDate = attrs[.modificationDate] as? Date
+    /// Report plugins.yml as edited when it differs from what the app last read or wrote. A
+    /// deleted file is not reported (as before): acting on it would uninstall every plugin.
+    func checkManifestChanged() {
+        guard let revision = try? FileRevision.current(of: manifestURL),
+              revision != lastKnownManifestRevision
         else {
             return
         }
-        if let lastMod = lastKnownManifestModDate, modDate <= lastMod {
-            return
-        }
-        lastKnownManifestModDate = modDate
+        lastKnownManifestRevision = revision
         onExternalEdit?()
+    }
+}
+
+// MARK: - FileRevision
+
+/// What a file held at one point: size, modification date and a SHA-256 of the contents. Any
+/// difference means the file was changed (or touched) since.
+struct FileRevision: Equatable {
+    let size: Int
+    let modificationDate: Date?
+    let sha256: String
+
+    init(data: Data, modificationDate: Date?) {
+        size = data.count
+        self.modificationDate = modificationDate
+        sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The file's revision now, or nil when it does not exist.
+    static func current(of url: URL) throws -> Self? {
+        guard try PluginsManifestStore.fileExists(url) else {
+            return nil
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try Self(data: Data(contentsOf: url), modificationDate: attrs[.modificationDate] as? Date)
     }
 }
 
 // MARK: - PluginsManifestError
 
 enum PluginsManifestError: Error, LocalizedError {
-    case fileTooLarge
+    case fileTooLarge(String)
     case invalidSource(String)
+    case unreadable(file: String, reason: String)
+    case invalidEncoding(String)
+    case changedDuringOperation(String)
+    case missingLinkTarget(String)
 
     var errorDescription: String? {
         switch self {
-        case .fileTooLarge:
-            "plugins.yml exceeds the 256 KB size limit"
+        case let .fileTooLarge(fileName):
+            "\(fileName) exceeds the 256 KB size limit"
         case let .invalidSource(source):
             "Invalid source (expected github:owner/repo): \(source)"
+        case let .unreadable(file, reason):
+            "\(file) could not be read, so plugins are not synced, installed or removed until it is fixed: \(reason)"
+        case let .invalidEncoding(file):
+            "\(file) is not valid UTF-8 text"
+        case let .missingLinkTarget(file):
+            "\(file) is a symbolic link to a file that does not exist"
+        case let .changedDuringOperation(file):
+            "\(file) changed on disk while plugins were being updated, so the update stopped before"
+                + " changing it. Check the file and try again."
         }
     }
 }

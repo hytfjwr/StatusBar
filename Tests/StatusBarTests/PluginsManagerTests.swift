@@ -198,6 +198,66 @@ struct PluginsManagerTests {
         #expect(b.pluginID == nil)
     }
 
+    // MARK: - Unreadable plugins.yml
+
+    @Test("An unreadable plugins.yml at startup blocks sync, install and remove and stays untouched")
+    func corruptManifestBlocksMutations() async throws {
+        let env = makeTempEnv()
+        defer { env.cleanup() }
+        let manifestURL = env.dir.appendingPathComponent("plugins.yml")
+        let corrupt = "plugins: [not-a-list"
+        try Data(corrupt.utf8).write(to: manifestURL)
+        // A managed plugin that a sync against an empty manifest would uninstall as drift.
+        try env.store.add(makeRecord(id: "com.test.a", githubURL: "https://github.com/user/repo-a"))
+        env.manifestStore.load()
+
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.sync()
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.sync(frozen: true)
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.add(source: "github:user/repo-b", version: "1.0.0")
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.remove(pluginID: "com.test.a")
+        }
+
+        #expect(try String(contentsOf: manifestURL, encoding: .utf8) == corrupt)
+        #expect(!env.manifestStore.lockExists)
+        #expect(env.store.record(forID: "com.test.a") != nil)
+    }
+
+    @Test("An unreadable plugins-lock.yml at startup blocks sync, install and remove and stays untouched")
+    func corruptLockBlocksMutations() async throws {
+        let env = makeTempEnv()
+        defer { env.cleanup() }
+        try env.manifestStore.saveManifest(PluginsManifest(plugins: [
+            PluginsManifestEntry(source: "github:user/repo-a", version: "1.0.0"),
+        ]))
+        let lockURL = env.dir.appendingPathComponent("plugins-lock.yml")
+        let corrupt = "lockfileVersion: [not-an-int"
+        try Data(corrupt.utf8).write(to: lockURL)
+        env.manifestStore.load()
+
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.sync()
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.sync(frozen: true)
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.add(source: "github:user/repo-b", version: "1.0.0")
+        }
+        await #expect(throws: PluginsManifestError.self) {
+            try await env.manager.remove(source: "github:user/repo-a")
+        }
+
+        #expect(try String(contentsOf: lockURL, encoding: .utf8) == corrupt)
+        #expect(env.manifestStore.currentManifest.plugins.count == 1)
+    }
+
     // MARK: - Lock SHA pin
 
     private func verify(version: String = "1.2.0", sha: String, against lockEntry: PluginsLockEntry?) throws {

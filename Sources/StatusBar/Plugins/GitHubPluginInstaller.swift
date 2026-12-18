@@ -218,7 +218,8 @@ final class GitHubPluginInstaller {
         repository: GitHubRepository,
         assetURL: String,
         expectedSHA256: String,
-        resolvedVersion: String
+        resolvedVersion: String,
+        beforeExtracting: (() throws -> Void)? = nil
     ) async throws -> InstalledPluginRecord {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Restoring \(owner)/\(repo) @ \(resolvedVersion) from lockfile")
@@ -229,6 +230,7 @@ final class GitHubPluginInstaller {
             logger.error("SHA-256 mismatch for \(owner)/\(repo) — expected \(expectedSHA256), got \(actualSHA)")
             throw GitHubPluginError.zipSHA256Mismatch(expected: expectedSHA256, actual: actualSHA)
         }
+        try beforeExtracting?()
 
         // Asset name is unused beyond logging; derive a reasonable label from the URL.
         let assetName = URL(string: assetURL)?.lastPathComponent ?? "plugin.statusplugin.zip"
