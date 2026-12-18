@@ -62,10 +62,13 @@ package: bundle
 	rm -f $(APP_NAME).zip
 	zip -r $(APP_NAME).zip $(APP_BUNDLE)
 
-install-cli: build
-	@echo "Installing $(CLI_NAME) to $(CLI_INSTALL_DIR)..."
+# Links the sbar inside the debug bundle rather than copying .build/debug/sbar: the app
+# accepts IPC only from the sbar bundled and signed with it (see IPCPeerVerifier.swift).
+install-cli:
+	@test -x $(DEBUG_BUNDLE)/Contents/MacOS/$(CLI_NAME) || { echo "$(DEBUG_BUNDLE) not found. Run 'make run-dev' first."; exit 1; }
+	@echo "Linking $(CLI_NAME) into $(CLI_INSTALL_DIR)..."
 	@mkdir -p $(CLI_INSTALL_DIR)
-	cp .build/debug/$(CLI_NAME) $(CLI_INSTALL_DIR)/$(CLI_NAME)
+	ln -sf "$(abspath $(DEBUG_BUNDLE))/Contents/MacOS/$(CLI_NAME)" $(CLI_INSTALL_DIR)/$(CLI_NAME)
 	@echo "Done. Run '$(CLI_NAME) --help' to get started."
 
 uninstall-cli:

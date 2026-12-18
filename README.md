@@ -295,7 +295,14 @@ Custom widgets are hot-reloaded along with the rest of `config.yml` — add, edi
 
 StatusBar includes a command-line tool `sbar` for controlling the app from the terminal or scripts. It communicates with the running app via Unix domain socket.
 
-When installed via Homebrew, `sbar` is automatically available on your PATH. For development builds, run `make install-cli`.
+The app checks the code signature of every process that connects, and serves it only if it is signed with the hardened runtime and:
+
+- for release builds (signed with the StatusBar release certificate): it has the signing identifier `io.github.hytfjwr.StatusBar.sbar` and is signed with that same certificate;
+- for any other build (ad hoc development builds, or builds signed with another certificate): it is the exact `sbar` binary next to the app's executable (same cdhash).
+
+Anything else is refused, including a separately built `sbar` and the `sbar` of v0.20.4 and earlier (signed without that identifier and without the hardened runtime). The check identifies the program on the other end of the socket, not who started it: any process running as your user can still run the bundled `sbar` itself.
+
+When installed via Homebrew, `sbar` is automatically available on your PATH. For development builds, run `make run-dev` and then `make install-cli`, which links the `sbar` inside the debug bundle onto your PATH.
 
 ### Commands
 
