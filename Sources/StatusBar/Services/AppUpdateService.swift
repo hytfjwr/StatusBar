@@ -330,10 +330,9 @@ final class AppUpdateService {
         // The shell script waits for the current process to fully exit before
         // relaunching to avoid the single-instance guard killing the new process.
         // Timeout after ~10s (50 × 0.2s) to avoid spinning forever.
-        // Diagnostic output goes to /tmp/statusbar-relaunch.log.
-        let logFile = "/tmp/statusbar-relaunch.log"
+        // Diagnostic output goes to `relaunchLogURL`, opened here and handed to the
+        // helper as stdout/stderr, so the path never appears in the script.
         let script = """
-        exec > "\(logFile)" 2>&1
         echo "relaunch: started at $(date), waiting for PID $1"
         i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
         echo "relaunch: PID $1 exited after ${i} polls"
@@ -350,14 +349,31 @@ final class AppUpdateService {
         let argv: [String?] = ["/bin/sh", "-c", script, "--", "\(pid)", targetPath, nil]
         var cArgv = argv.map { $0.flatMap { strdup($0) } }
 
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        let logFD = openRelaunchLog(at: relaunchLogURL)
+        if logFD >= 0 {
+            posix_spawn_file_actions_adddup2(&fileActions, logFD, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, logFD, STDERR_FILENO)
+        } else {
+            // Relaunch without the log rather than let the helper write to the app's own stdout/stderr.
+            logger.error("Could not open the relaunch log (errno \(errno)); relaunching without it")
+            posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+            posix_spawn_file_actions_adddup2(&fileActions, STDOUT_FILENO, STDERR_FILENO)
+        }
+
         var childPid: pid_t = 0
         let spawnResult = posix_spawn(
-            &childPid, "/bin/sh", nil, &attr,
+            &childPid, "/bin/sh", &fileActions, &attr,
             &cArgv, environ
         )
 
         cArgv.compactMap(\.self).forEach { free($0) }
         posix_spawnattr_destroy(&attr)
+        posix_spawn_file_actions_destroy(&fileActions)
+        if logFD >= 0 {
+            close(logFD)
+        }
 
         if spawnResult != 0 {
             logger.error("posix_spawn failed with code \(spawnResult)")
@@ -374,6 +390,40 @@ final class AppUpdateService {
         }
 
         NSApp.terminate(nil)
+    }
+
+    /// Lives in the per-user temporary directory (`$TMPDIR`, mode 0700), not the shared `/tmp`,
+    /// where another user could pre-create or symlink a fixed name.
+    nonisolated static var relaunchLogURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("statusbar-relaunch.log")
+    }
+
+    /// Opens the relaunch log for writing, truncated and readable only by the user.
+    /// Returns the file descriptor, or -1 when the path is not a regular file owned by the user
+    /// or any step fails.
+    nonisolated static func openRelaunchLog(at url: URL) -> Int32 {
+        // O_NONBLOCK: opening an existing FIFO for writing would otherwise block until a reader appears.
+        // No O_TRUNC: nothing is truncated before fstat shows it is the user's own regular file.
+        // O_CLOEXEC keeps this descriptor out of the helper; the dup2'd stdout/stderr copies are not close-on-exec.
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            return -1
+        }
+        var info = stat()
+        let flags = fcntl(fd, F_GETFL)
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              // The mode passed to open() applies only when the file is created; tighten a file left by an older build.
+              fchmod(fd, S_IRUSR | S_IWUSR) == 0,
+              ftruncate(fd, 0) == 0,
+              flags >= 0, fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
+        else {
+            let error = errno
+            close(fd)
+            errno = error
+            return -1
+        }
+        return fd
     }
 
     // MARK: - Version
