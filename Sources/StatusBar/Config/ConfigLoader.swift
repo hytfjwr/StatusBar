@@ -75,7 +75,12 @@ final class ConfigLoader {
     nonisolated static func performBootstrapLoad(fileURL: URL) -> BootstrapOutcome {
         let fm = FileManager.default
         let dir = fileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Owner-only when created here: the plugins folder inside holds dylibs the app loads.
+        // An existing directory is the user's and keeps its permissions.
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
 
         do {
             let config = try loadConfig(from: fileURL)

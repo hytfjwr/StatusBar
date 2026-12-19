@@ -185,7 +185,6 @@ struct PluginsSection: View {
             Toggle("", isOn: Binding(
                 get: { plugin.enabled },
                 set: { newValue in
-                    store.setEnabled(newValue, for: plugin.id)
                     togglePlugin(plugin, enabled: newValue)
                 }
             ))
@@ -356,33 +355,24 @@ extension PluginsSection {
                 guard let source = PluginsManifestEntry.source(fromGitHubURL: update.githubURL) else {
                     throw PluginsManagerError.unknownPlugin(update.pluginID)
                 }
-                let record = try await manager.add(source: source, version: "latest").record
+                let result = try await manager.add(source: source, version: "latest")
                 availableUpdates.removeAll { $0.pluginID == update.pluginID }
-
-                // Attempt hot-reload if the old plugin is loaded, otherwise cold-load
-                let loader = DylibPluginLoader.shared
-                let registry = WidgetRegistry.shared
-                var reloaded = false
-                if loader.isLoaded(update.pluginID) {
-                    do {
-                        try loader.reload(
-                            pluginID: update.pluginID,
-                            bundleURL: pluginBundleURL(for: record),
-                            into: registry
-                        )
-                        registry.finalizeRegistration()
-                        startNewWidgets(for: record.id)
-                        reloaded = true
-                    } catch {
-                        print("[PluginsSection] Hot-reload failed: \(error.localizedDescription)")
-                    }
+                let record = result.record
+                guard result.action != .skipped else {
+                    installSuccess = "\(record.name) is already at v\(record.version)."
+                    isInstalling = false
+                    return
+                }
+                let activation = await manager.activate(record)
+                if let problem = failureMessage(activation, record: record) {
+                    installError = "Update failed: \(problem)"
+                } else if case .disabled = activation {
+                    installSuccess = "\(record.name) updated to v\(record.version). It is turned off, so it was not loaded."
                 } else {
-                    reloaded = hotLoadPlugin(record)
+                    installSuccess = "\(record.name) updated to v\(record.version)."
                 }
-                installSuccess = "\(record.name) updated to v\(record.version)."
-                if !reloaded {
-                    needsRestart = true
-                }
+            } catch PluginsManagerError.installDeclined {
+                // The user said no in the confirmation dialog; nothing went wrong.
             } catch {
                 installError = "Update failed: \(error.localizedDescription)"
             }
@@ -402,16 +392,26 @@ extension PluginsSection {
             do {
                 let (owner, repo) = try GitHubPluginInstaller.shared.parseGitHubURL(githubURL)
                 let source = "github:\(owner)/\(repo)"
-                let record = try await manager.add(source: source, version: "latest").record
+                let result = try await manager.add(source: source, version: "latest")
+                let record = result.record
                 githubURL = ""
 
-                // Try hot-loading the plugin immediately
-                if hotLoadPlugin(record) {
-                    installSuccess = "\(record.name) v\(record.version) installed and loaded."
-                } else {
-                    installSuccess = "\(record.name) v\(record.version) installed."
-                    showRestartDialog(pluginName: record.name)
+                guard result.action != .skipped else {
+                    installSuccess = "\(record.name) v\(record.version) is already installed."
+                    isInstalling = false
+                    return
                 }
+                // Load it now; an older version that is running is reloaded, not loaded twice.
+                let activation = await manager.activate(record)
+                if let problem = failureMessage(activation, record: record) {
+                    installError = problem
+                } else if case .disabled = activation {
+                    installSuccess = "\(record.name) v\(record.version) installed. It is turned off, so it was not loaded."
+                } else {
+                    installSuccess = "\(record.name) v\(record.version) installed and loaded."
+                }
+            } catch PluginsManagerError.installDeclined {
+                // The user said no in the confirmation dialog; nothing went wrong.
             } catch {
                 installError = error.localizedDescription
             }
@@ -427,38 +427,27 @@ extension PluginsSection {
 
         Task {
             do {
-                let result = try await manager.sync(frozen: false)
+                var result = try await manager.sync(frozen: false)
 
-                // Hot-load any newly installed plugins so the bar updates without restart.
-                var anyHotLoadFailed = false
+                // Hot-load any newly installed plugins so the bar updates without restart. One
+                // that does not end up running counts as failed, not as installed or updated.
                 for pluginID in result.installed + result.updated {
                     guard let record = store.record(forID: pluginID) else {
-                        anyHotLoadFailed = true
                         continue
                     }
-                    if DylibPluginLoader.shared.isLoaded(pluginID) {
-                        let bundleURL = pluginBundleURL(for: record)
-                        do {
-                            try DylibPluginLoader.shared.reload(
-                                pluginID: pluginID, bundleURL: bundleURL, into: WidgetRegistry.shared
-                            )
-                            WidgetRegistry.shared.finalizeRegistration()
-                            startNewWidgets(for: pluginID)
-                        } catch {
-                            anyHotLoadFailed = true
-                        }
-                    } else if !hotLoadPlugin(record) {
-                        anyHotLoadFailed = true
+                    if let problem = await failureMessage(manager.activate(record), record: record) {
+                        result.recordActivationFailure(pluginID: pluginID, message: problem)
                     }
                 }
 
-                if !result.uninstalled.isEmpty || anyHotLoadFailed {
+                if !result.uninstalled.isEmpty {
                     needsRestart = true
                 }
 
                 syncSummary = "\(result.summary)."
-                if result.hasErrors {
-                    installError = result.errors.map { "\($0.source): \($0.message)" }.joined(separator: "\n")
+                let errors = result.errors.map { "\($0.source): \($0.message)" }
+                if !errors.isEmpty {
+                    installError = errors.joined(separator: "\n")
                 }
             } catch {
                 installError = "Sync failed: \(error.localizedDescription)"
@@ -467,83 +456,43 @@ extension PluginsSection {
         }
     }
 
-    private func pluginBundleURL(for record: InstalledPluginRecord) -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/statusbar/plugins")
-            .appendingPathComponent("\(record.bundleName).statusplugin")
+    /// What went wrong when `record`'s new version is not running, naming the version the
+    /// registry holds after an update was undone.
+    private func failureMessage(_ activation: PluginActivation, record: InstalledPluginRecord) -> String? {
+        activation.failureMessage(
+            name: record.name, newVersion: record.version, previousVersion: store.record(forID: record.id)?.version
+        )
     }
 
-    private func startNewWidgets(for pluginID: String) {
-        let registry = WidgetRegistry.shared
-        let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-        let pluginWidgetIDs = Set(DylibPluginLoader.shared.widgetIDs(for: pluginID))
-        for widget in allWidgets where pluginWidgetIDs.contains(widget.id) {
-            widget.start()
-        }
-    }
-
-    /// Attempt to load the plugin without restart. Returns true on success.
-    private func hotLoadPlugin(_ record: InstalledPluginRecord) -> Bool {
-        let registry = WidgetRegistry.shared
-        let existingIDs = Set(registry.layout.map(\.id))
-
-        do {
-            try DylibPluginLoader.shared.load(bundleURL: pluginBundleURL(for: record), into: registry)
-            registry.finalizeRegistration()
-
-            // Start only the newly added widgets
-            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widget in allWidgets where !existingIDs.contains(widget.id) {
-                widget.start()
-            }
-            return true
-        } catch {
-            print("[PluginsSection] Hot-load failed: \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    private func showRestartDialog(pluginName: String) {
-        let alert = NSAlert()
-        alert.messageText = "Restart Required"
-        alert.informativeText = "\(pluginName) was installed but could not be loaded at runtime. Restart to activate the plugin."
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Restart Now")
-        alert.addButton(withTitle: "Later")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            AppUpdateService.relaunchApp()
-        }
-    }
-
+    /// Turning a plugin on or off waits for a sync or install in progress (the manager's queue),
+    /// so it never loads, or keeps, an update whose files are not recorded yet.
     private func togglePlugin(_ plugin: InstalledPluginRecord, enabled: Bool) {
         let loader = DylibPluginLoader.shared
         let registry = WidgetRegistry.shared
 
-        if enabled {
-            // If not loaded yet, load from disk
-            if !loader.isLoaded(plugin.id) {
-                do {
-                    try loader.load(bundleURL: pluginBundleURL(for: plugin), into: registry)
-                    registry.finalizeRegistration()
-                } catch {
-                    print("[PluginsSection] Failed to load plugin: \(error.localizedDescription)")
-                    needsRestart = true
-                    return
+        Task {
+            let activation: PluginActivation?
+            do {
+                activation = try await manager.setEnabled(enabled, pluginID: plugin.id)
+            } catch {
+                installError = "Could not turn \(plugin.name) \(enabled ? "on" : "off"): \(error.localizedDescription)"
+                return
+            }
+            if let activation, let problem = failureMessage(activation, record: plugin) {
+                installError = problem
+                return
+            }
+            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
+            for widgetID in loader.widgetIDs(for: plugin.id) {
+                if enabled {
+                    // Show and start widgets
+                    registry.setVisible(true, for: widgetID)
+                    allWidgets.first { $0.id == widgetID }?.start()
+                } else {
+                    // Stop and hide widgets
+                    allWidgets.first { $0.id == widgetID }?.stop()
+                    registry.setVisible(false, for: widgetID)
                 }
-            }
-            // Show and start widgets
-            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widgetID in loader.widgetIDs(for: plugin.id) {
-                registry.setVisible(true, for: widgetID)
-                allWidgets.first { $0.id == widgetID }?.start()
-            }
-        } else {
-            // Stop and hide widgets
-            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widgetID in loader.widgetIDs(for: plugin.id) {
-                allWidgets.first { $0.id == widgetID }?.stop()
-                registry.setVisible(false, for: widgetID)
             }
         }
     }
