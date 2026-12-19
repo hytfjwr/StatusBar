@@ -4,6 +4,9 @@ APP_NAME = StatusBar
 APP_BUNDLE = $(APP_NAME).app
 DEBUG_BUNDLE = .build/debug/$(APP_BUNDLE)
 CLI_NAME = sbar
+# Signing identifier of the bundled sbar, fixed so a code requirement can name it (the app's IPC peer
+# check does). Without it, codesign uses the file name, "sbar", as releases up to v0.20.4 did.
+CLI_IDENTIFIER = io.github.hytfjwr.StatusBar.sbar
 CLI_INSTALL_DIR = /opt/homebrew/bin
 
 # Code signing identity. "-" signs ad hoc. macOS keys privacy permissions to the
@@ -13,13 +16,20 @@ SIGN_IDENTITY ?= -
 
 # $(call assemble_bundle,<bundle path>,<build dir>): copy the products into a
 # bundle and sign it.
+#
+# Signed inside out, each part on its own (--deep would give every part the app's
+# entitlements): the libraries, then sbar, then the app. Executables get the
+# hardened runtime. sbar gets no entitlements: it loads no third-party code, so it
+# keeps library validation and cannot be made to load a planted library.
 define assemble_bundle
 	rm -rf $(1)
 	mkdir -p $(1)/Contents/MacOS $(1)/Contents/Frameworks $(1)/Contents/Resources
 	cp $(2)/$(APP_NAME) $(2)/$(CLI_NAME) $(1)/Contents/MacOS/
 	cp $(2)/libStatusBarKit.dylib $(1)/Contents/Frameworks/
 	cp Resources/Info.plist $(1)/Contents/
-	codesign --force --deep --entitlements StatusBar.entitlements -s "$(SIGN_IDENTITY)" $(1)
+	for lib in $(1)/Contents/Frameworks/*; do codesign --force -s "$(SIGN_IDENTITY)" "$$lib" || exit 1; done
+	codesign --force --options runtime --identifier $(CLI_IDENTIFIER) -s "$(SIGN_IDENTITY)" $(1)/Contents/MacOS/$(CLI_NAME)
+	codesign --force --options runtime --entitlements StatusBar.entitlements -s "$(SIGN_IDENTITY)" $(1)
 endef
 
 build:
@@ -52,10 +62,13 @@ package: bundle
 	rm -f $(APP_NAME).zip
 	zip -r $(APP_NAME).zip $(APP_BUNDLE)
 
-install-cli: build
-	@echo "Installing $(CLI_NAME) to $(CLI_INSTALL_DIR)..."
+# Links the sbar inside the debug bundle rather than copying .build/debug/sbar: the app
+# accepts IPC only from the sbar bundled and signed with it (see IPCPeerVerifier.swift).
+install-cli:
+	@test -x $(DEBUG_BUNDLE)/Contents/MacOS/$(CLI_NAME) || { echo "$(DEBUG_BUNDLE) not found. Run 'make run-dev' first."; exit 1; }
+	@echo "Linking $(CLI_NAME) into $(CLI_INSTALL_DIR)..."
 	@mkdir -p $(CLI_INSTALL_DIR)
-	cp .build/debug/$(CLI_NAME) $(CLI_INSTALL_DIR)/$(CLI_NAME)
+	ln -sf "$(abspath $(DEBUG_BUNDLE))/Contents/MacOS/$(CLI_NAME)" $(CLI_INSTALL_DIR)/$(CLI_NAME)
 	@echo "Done. Run '$(CLI_NAME) --help' to get started."
 
 uninstall-cli:
