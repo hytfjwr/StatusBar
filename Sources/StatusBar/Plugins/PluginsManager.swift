@@ -11,7 +11,15 @@ struct PluginsSyncResult {
     var updated: [String] = []
     var uninstalled: [String] = []
     var skipped: [String] = []
+    /// Sources the user declined in the confirmation dialog. Not failures: nothing went wrong, and
+    /// the next sync asks again.
+    var declined: [String] = []
+    /// Failures: checksum mismatches, download, file and install errors.
     var errors: [(source: String, message: String)] = []
+    /// Plugins no longer declared in plugins.yml that were kept, with their lock entries, because
+    /// another entry was declined or failed (it may be meant to replace them). The next sync
+    /// that goes through removes them.
+    var postponedRemovals: [String] = []
 
     var hasErrors: Bool {
         !errors.isEmpty
@@ -28,14 +36,27 @@ struct PluginsSyncResult {
         errors.append((source: pluginID, message: message))
     }
 
-    /// Short human-readable summary for toasts and UI labels.
+    /// Short human-readable summary for toasts and UI labels. "Already up to date" only when
+    /// nothing changed, failed or was declined.
     var summary: String {
         let parts: [String] = [
             installed.isEmpty ? nil : "\(installed.count) installed",
             updated.isEmpty ? nil : "\(updated.count) updated",
             uninstalled.isEmpty ? nil : "\(uninstalled.count) removed",
+            errors.isEmpty ? nil : "\(errors.count) failed",
+            declined.isEmpty ? nil : "\(declined.count) declined",
+            postponedRemovals.isEmpty ? nil : "\(postponedRemovals.count) removal(s) postponed",
         ].compactMap(\.self)
         return parts.isEmpty ? "Already up to date" : parts.joined(separator: ", ")
+    }
+
+    /// The summary plus the first failure, which usually says what to do (e.g. a checksum
+    /// mismatch names plugins-lock.yml), for a toast that has room for one message.
+    var summaryWithFirstError: String {
+        guard let first = errors.first else {
+            return summary
+        }
+        return "\(summary). \(first.source): \(first.message)"
     }
 }
 
@@ -52,6 +73,8 @@ final class PluginsManager {
     let manifestStore: PluginsManifestStore
     let pluginStore: PluginStore
     let installer: GitHubPluginInstaller
+    /// Asks the user before a newly downloaded plugin version is placed on disk.
+    let confirmer: any PluginInstallConfirming
 
     /// True when plugins.yml has been edited externally since the last successful sync.
     private(set) var isDirty: Bool = false
@@ -69,13 +92,20 @@ final class PluginsManager {
         manifestStore = .shared
         pluginStore = .shared
         installer = .shared
+        confirmer = AlertPluginInstallConfirmer()
     }
 
-    /// Testable initializer accepting DI for manifest store, plugin store, and installer.
-    init(manifestStore: PluginsManifestStore, pluginStore: PluginStore, installer: GitHubPluginInstaller) {
+    /// Testable initializer accepting DI for manifest store, plugin store, installer, and confirmer.
+    init(
+        manifestStore: PluginsManifestStore,
+        pluginStore: PluginStore,
+        installer: GitHubPluginInstaller,
+        confirmer: any PluginInstallConfirming
+    ) {
         self.manifestStore = manifestStore
         self.pluginStore = pluginStore
         self.installer = installer
+        self.confirmer = confirmer
     }
 
     // MARK: - Bootstrap
@@ -238,8 +268,12 @@ final class PluginsManager {
                 if case PluginsManifestError.changedDuringOperation = error {
                     throw error
                 }
-                logger.error("Sync failed for \(entry.source): \(error.localizedDescription)")
-                result.errors.append((source: entry.source, message: error.localizedDescription))
+                if case PluginsManagerError.installDeclined = error {
+                    result.declined.append(entry.source)
+                } else {
+                    logger.error("Sync failed for \(entry.source): \(error.localizedDescription)")
+                    result.errors.append((source: entry.source, message: error.localizedDescription))
+                }
                 // Preserve the previous lock entry if any, so partial failures don't lose state
                 // (in particular its checksum, whatever case the source is written in).
                 if let existing = lock.entry(forSource: entry.source) {
@@ -249,14 +283,42 @@ final class PluginsManager {
         }
 
         // Drift: registry has non-local plugins that are not declared in plugins.yml → uninstall.
-        // GitHub repository names are case-insensitive, so normalize for comparison. A plugin this
-        // sync installed or updated is never removed here, whatever its record says.
+        // GitHub repository names are case-insensitive, so normalize for comparison. A declined or
+        // failed entry may be the replacement for an undeclared plugin (the source was edited to
+        // point at a new repository): keep the old plugin and its pin until a sync goes through,
+        // so declining leaves the installation as it was.
+        newLockEntries += try uninstallDrift(manifest: manifest, lock: lock, result: &result)
+
+        // Rewrite the lock only when it changed: a sync that skipped or declined everything leaves
+        // the file (or its absence) as it was.
+        let newLock = PluginsLock(plugins: newLockEntries)
+        if newLock != lock {
+            try manifestStore.saveLock(newLock)
+        }
+        isDirty = false
+        return result
+    }
+
+    /// Uninstalls managed plugins that plugins.yml no longer declares, unless an entry was
+    /// declined or failed: then the removals are postponed, and the undeclared plugins' lock
+    /// entries are returned so their pins are kept.
+    private func uninstallDrift(
+        manifest: PluginsManifest,
+        lock: PluginsLock,
+        result: inout PluginsSyncResult
+    ) throws -> [PluginsLockEntry] {
         let declaredSources = Set(manifest.plugins.map(\.sourceKey))
+        let postponeRemovals = !result.declined.isEmpty || !result.errors.isEmpty
+        // A plugin this sync installed or updated is never removed here, whatever its record says.
         let placed = Set(result.installed + result.updated)
         for record in pluginStore.plugins where !record.isLocal && !placed.contains(record.id) {
             guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
                   !declaredSources.contains(PluginsManifestEntry.sourceKey(source))
             else {
+                continue
+            }
+            if postponeRemovals {
+                result.postponedRemovals.append(record.id)
                 continue
             }
             try manifestStore.ensureUnchanged()
@@ -269,10 +331,7 @@ final class PluginsManager {
                 result.errors.append((source: source, message: error.localizedDescription))
             }
         }
-
-        try manifestStore.saveLock(PluginsLock(plugins: newLockEntries))
-        isDirty = false
-        return result
+        return postponeRemovals ? lock.plugins.filter { !declaredSources.contains($0.sourceKey) } : []
     }
 
     // MARK: - GUI helpers
@@ -518,12 +577,18 @@ final class PluginsManager {
         }
 
         let installVersion: String? = entry.isLatest ? nil : entry.version
-        let install = try await installer
-            .install(from: repository, version: installVersion) { [manifestStore] version, zipSHA256 in
+        let install = try await installer.install(
+            from: repository,
+            version: installVersion,
+            verifyZip: { [manifestStore] version, zipSHA256 in
                 // The download is the long wait: an edit made meanwhile stops the install here.
                 try manifestStore.ensureUnchanged()
                 try Self.verifyLockedZip(version: version, zipSHA256: zipSHA256, against: existingLock)
+            },
+            confirm: { [self] candidate in
+                try await checkBeforeInstall(candidate, lockEntry: existingLock)
             }
+        )
 
         let lockEntry = PluginsLockEntry(
             source: entry.source,
@@ -536,6 +601,26 @@ final class PluginsManager {
         )
         let action: EntryOutcome.Action = existingLock == nil ? .installed : .updated
         return EntryOutcome(lockEntry: lockEntry, record: install.record, action: action)
+    }
+
+    /// Runs after a plugin is downloaded and validated and before it is placed on disk: the lock's
+    /// checksum first, then the user's approval unless the lock already vouches for this exact zip.
+    /// The dialog can stay open for a long time, so the files are checked again after it.
+    func checkBeforeInstall(_ candidate: InstallCandidate, lockEntry: PluginsLockEntry?) async throws {
+        try Self.verifyLockedZip(version: candidate.version, zipSHA256: candidate.zipSHA256, against: lockEntry)
+        let installedVersion = pluginStore.record(forID: candidate.pluginID).flatMap { $0.isLocal ? nil : $0.version }
+        if PluginInstallConfirmation.isRequired(for: candidate, lockEntry: lockEntry, installedVersion: installedVersion) {
+            let request = PluginInstallConfirmation(
+                candidate: candidate, lockEntry: lockEntry, installedVersion: installedVersion
+            )
+            guard await confirmer.confirm(request) else {
+                logger.info("User declined installing \(candidate.pluginID) \(candidate.version)")
+                throw PluginsManagerError.installDeclined(candidate.pluginID)
+            }
+        }
+        // Every path, with or without a dialog: an edit made while the download was unpacked (or
+        // the dialog was open) stops the install before anything is placed.
+        try manifestStore.ensureUnchanged()
     }
 
     /// Trust on first use: once plugins-lock.yml records a zip SHA-256 for a version, every later
@@ -638,8 +723,12 @@ final class PluginsManager {
             repository: repository,
             assetURL: assetURL,
             expectedSHA256: expectedSHA,
-            resolvedVersion: lockEntry.resolvedVersion,
-            beforeExtracting: manifestStore.ensureUnchanged
+            resolvedVersion: GitHubPluginInstaller.normalizeVersion(lockEntry.resolvedVersion),
+            pluginID: lockEntry.pluginID,
+            beforeExtracting: manifestStore.ensureUnchanged,
+            confirm: { [self] candidate in
+                try await checkBeforeInstall(candidate, lockEntry: lockEntry)
+            }
         )
         return EntryOutcome(lockEntry: lockEntry, record: record, action: .installed)
     }
@@ -682,6 +771,7 @@ enum PluginsManagerError: Error, LocalizedError {
     case lockedZipChanged(version: String, expected: String, actual: String)
     case duplicateSource(String, file: String)
     case manifestNotDeclared
+    case installDeclined(String)
 
     var errorDescription: String? {
         switch self {
@@ -706,6 +796,8 @@ enum PluginsManagerError: Error, LocalizedError {
                 + " to remove every plugin it installed."
         case let .duplicateSource(source, file):
             "\(file) lists \(source) more than once (names are compared without case). Keep one entry and sync again."
+        case let .installDeclined(id):
+            "Installing \(id) was cancelled"
         }
     }
 }

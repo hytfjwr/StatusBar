@@ -372,6 +372,8 @@ extension PluginsSection {
                 } else {
                     installSuccess = "\(record.name) updated to v\(record.version)."
                 }
+            } catch PluginsManagerError.installDeclined {
+                // The user said no in the confirmation dialog; nothing went wrong.
             } catch {
                 installError = "Update failed: \(error.localizedDescription)"
             }
@@ -409,6 +411,8 @@ extension PluginsSection {
                 } else {
                     installSuccess = "\(record.name) v\(record.version) installed and loaded."
                 }
+            } catch PluginsManagerError.installDeclined {
+                // The user said no in the confirmation dialog; nothing went wrong.
             } catch {
                 installError = error.localizedDescription
             }

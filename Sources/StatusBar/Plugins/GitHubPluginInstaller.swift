@@ -31,6 +31,7 @@ enum GitHubPluginError: Error, LocalizedError {
     case pluginIDTaken(id: String, source: String, installedFrom: String)
     /// The repository's installed plugin has id `from`, and the release has id `to`.
     case pluginIDChanged(source: String, from: String, to: String)
+    case lockedPluginMismatch(expected: String, found: String)
 
     var errorDescription: String? {
         switch self {
@@ -80,6 +81,8 @@ enum GitHubPluginError: Error, LocalizedError {
         case let .pluginIDChanged(source, from, to):
             "This release of \(source) changes the plugin's id from \(from) to \(to); "
                 + "uninstall the plugin and install it again."
+        case let .lockedPluginMismatch(expected, found):
+            "plugins-lock.yml records \(expected), but the downloaded plugin is \(found), so it was not installed."
         }
     }
 
@@ -98,6 +101,24 @@ struct InstallResult {
     let zipSHA256: String
     /// URL the zip was downloaded from (typically objects.githubusercontent.com).
     let assetURL: String
+}
+
+// MARK: - InstallCandidate
+
+/// A downloaded and validated plugin that `install(from:)` is about to place on disk.
+struct InstallCandidate {
+    let pluginID: String
+    let owner: String
+    let repo: String
+    /// Release version (no leading "v").
+    let version: String
+    /// SHA-256 of the downloaded .statusplugin.zip (hex, lowercase).
+    let zipSHA256: String
+
+    /// The plugins.yml source this was downloaded from.
+    var source: String {
+        "github:\(owner)/\(repo)"
+    }
 }
 
 // MARK: - PluginInstallLimits
@@ -178,10 +199,13 @@ final class GitHubPluginInstaller {
     ///   - verifyZip: Gets the release version (no leading "v") and the SHA-256 of the downloaded
     ///     zip right after the download, before the zip is written anywhere or extracted. Throwing
     ///     aborts the install.
+    ///   - confirm: Runs after the bundle is extracted and validated, before anything in the plugins
+    ///     directory changes (e.g. to ask the user). Throwing aborts the install.
     func install(
         from repository: GitHubRepository,
         version: String? = nil,
-        verifyZip: ((_ version: String, _ zipSHA256: String) throws -> Void)? = nil
+        verifyZip: ((_ version: String, _ zipSHA256: String) throws -> Void)? = nil,
+        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil
     ) async throws -> InstallResult {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Installing plugin from \(owner)/\(repo) (version: \(version ?? "latest"))")
@@ -207,22 +231,32 @@ final class GitHubPluginInstaller {
             owner: owner,
             repo: repo,
             resolvedVersion: releaseVersion
-        )
+        ) { manifest in
+            try await confirm?(InstallCandidate(
+                pluginID: manifest.id, owner: owner, repo: repo, version: releaseVersion, zipSHA256: zipSHA256
+            ))
+        }
 
         return InstallResult(record: record, zipSHA256: zipSHA256, assetURL: asset.browserDownloadURL)
     }
 
     /// Install (or re-install) a plugin using a lockfile entry. Downloads from the recorded
     /// asset URL and verifies the SHA-256 before placing the bundle on disk.
+    /// The asset URL must be a release download of the locked repository, and the downloaded
+    /// plugin must be the locked plugin id. `confirm` runs after that, before anything in the
+    /// plugins directory changes.
     func installFromLock(
         repository: GitHubRepository,
         assetURL: String,
         expectedSHA256: String,
         resolvedVersion: String,
-        beforeExtracting: (() throws -> Void)? = nil
+        pluginID: String,
+        beforeExtracting: (() throws -> Void)? = nil,
+        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil
     ) async throws -> InstalledPluginRecord {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Restoring \(owner)/\(repo) @ \(resolvedVersion) from lockfile")
+        try Self.checkAssetURL(assetURL, owner: owner, repo: repo)
 
         let zipData = try await downloadAsset(url: assetURL)
         let actualSHA = Self.hexHash(of: zipData)
@@ -240,7 +274,14 @@ final class GitHubPluginInstaller {
             owner: owner,
             repo: repo,
             resolvedVersion: resolvedVersion
-        )
+        ) { manifest in
+            guard manifest.id == pluginID else {
+                throw GitHubPluginError.lockedPluginMismatch(expected: pluginID, found: manifest.id)
+            }
+            try await confirm?(InstallCandidate(
+                pluginID: manifest.id, owner: owner, repo: repo, version: resolvedVersion, zipSHA256: actualSHA
+            ))
+        }
     }
 
     /// Shared install pipeline: extract, validate, place on disk, register in the store.
@@ -249,13 +290,19 @@ final class GitHubPluginInstaller {
         assetName: String,
         owner: String,
         repo: String,
-        resolvedVersion: String
+        resolvedVersion: String,
+        beforePlacing: (@MainActor (DylibPluginManifest) async throws -> Void)? = nil
     ) async throws -> InstalledPluginRecord {
         let (pluginBundle, tempDir) = try await extractAndValidate(zipData: zipData, assetName: assetName)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let manifest = try validateBundle(pluginBundle)
         try checkOwnership(of: manifest.id, owner: owner, repo: repo)
+        if let beforePlacing {
+            try await beforePlacing(manifest)
+            // A confirmation dialog can stay open for a long time: check again what it saw.
+            try checkOwnership(of: manifest.id, owner: owner, repo: repo)
+        }
         let bundleName = try bundleName(for: manifest)
         let previousRecord = store.record(forID: manifest.id)
         let destURL = try placeBundle(pluginBundle, named: bundleName, pluginID: manifest.id, previousRecord: previousRecord)
@@ -494,30 +541,6 @@ final class GitHubPluginInstaller {
         return updates
     }
 
-    // MARK: - Version Helpers
-
-    /// Strip leading "v"/"V" prefix from version strings for consistent comparison.
-    /// Both release tags ("v1.0.0") and manifest versions ("1.0.0" or "v1.0.0") are normalized.
-    static func normalizeVersion(_ version: String) -> String {
-        // At most one leading "v": "vv1.2.3" and "1.2.3v" are not plain versions and must not
-        // turn into one.
-        version.hasPrefix("v") || version.hasPrefix("V") ? String(version.dropFirst()) : version
-    }
-
-    /// Whether an update is available: only when both versions are plain MAJOR.MINOR[.PATCH]
-    /// versions (after dropping a leading "v") and the latest is strictly greater. A version that
-    /// does not parse, such as "1.2.0-beta" or a date, cannot be ordered, so it is unknown and never
-    /// offered as an update (before, any difference counted as newer, so a downgrade or a
-    /// prerelease was offered).
-    static func needsUpdate(installed: String, latestTag: String) -> Bool {
-        guard let installedVersion = PluginBundleChecks.parseVersion(normalizeVersion(installed)),
-              let latestVersion = PluginBundleChecks.parseVersion(normalizeVersion(latestTag))
-        else {
-            return false
-        }
-        return latestVersion > installedVersion
-    }
-
     // MARK: - Private
 
     /// Parse a GitHub address the user typed or a registry record keeps (see
@@ -719,6 +742,32 @@ final class GitHubPluginInstaller {
             throw GitHubPluginError.responseTooLarge(limit: limits.maxDownloadBytes)
         }
         return fetch.data
+    }
+}
+
+// MARK: - Version helpers
+
+extension GitHubPluginInstaller {
+    /// Strip leading "v"/"V" prefix from version strings for consistent comparison.
+    /// Both release tags ("v1.0.0") and manifest versions ("1.0.0" or "v1.0.0") are normalized.
+    static func normalizeVersion(_ version: String) -> String {
+        // At most one leading "v": "vv1.2.3" and "1.2.3v" are not plain versions and must not
+        // turn into one.
+        version.hasPrefix("v") || version.hasPrefix("V") ? String(version.dropFirst()) : version
+    }
+
+    /// Whether an update is available: only when both versions are plain MAJOR.MINOR[.PATCH]
+    /// versions (after dropping a leading "v") and the latest is strictly greater. A version that
+    /// does not parse, such as "1.2.0-beta" or a date, cannot be ordered, so it is unknown and never
+    /// offered as an update (before, any difference counted as newer, so a downgrade or a
+    /// prerelease was offered).
+    static func needsUpdate(installed: String, latestTag: String) -> Bool {
+        guard let installedVersion = PluginBundleChecks.parseVersion(normalizeVersion(installed)),
+              let latestVersion = PluginBundleChecks.parseVersion(normalizeVersion(latestTag))
+        else {
+            return false
+        }
+        return latestVersion > installedVersion
     }
 }
 

@@ -2,6 +2,8 @@ import Foundation
 @testable import StatusBar
 import Testing
 
+// MARK: - PluginsManagerTests
+
 @MainActor
 struct PluginsManagerTests {
     private struct TempEnv {
@@ -12,7 +14,7 @@ struct PluginsManagerTests {
         let cleanup: @Sendable () -> Void
     }
 
-    private func makeTempEnv() -> TempEnv {
+    private func makeTempEnv(confirmer: any PluginInstallConfirming = FakeConfirmer()) -> TempEnv {
         let temp = PluginTestSupport.makeTempDir()
         let manifestStore = PluginsManifestStore(
             manifestURL: temp.url.appendingPathComponent("plugins.yml"),
@@ -22,7 +24,8 @@ struct PluginsManagerTests {
         let manager = PluginsManager(
             manifestStore: manifestStore,
             pluginStore: pluginStore,
-            installer: GitHubPluginInstaller.shared
+            installer: GitHubPluginInstaller.shared,
+            confirmer: confirmer
         )
         return TempEnv(
             manager: manager, dir: temp.url, store: pluginStore,
@@ -264,6 +267,10 @@ struct PluginsManagerTests {
         try PluginsManager.verifyLockedZip(version: version, zipSHA256: sha, against: lockEntry)
     }
 
+    private func candidate(version: String = "1.2.0", sha: String = "aaaa", repo: String = "a") -> InstallCandidate {
+        InstallCandidate(pluginID: "com.user.a", owner: "user", repo: repo, version: version, zipSHA256: sha)
+    }
+
     private func lockEntry(version: String = "1.2.0", sha: String?) -> PluginsLockEntry {
         PluginsLockEntry(
             source: "github:user/a", resolvedVersion: version,
@@ -295,6 +302,89 @@ struct PluginsManagerTests {
         try verify(version: "1.3.0", sha: "bbbb", against: lockEntry(sha: "aaaa"))
         // Migrated entry: version known, checksum not recorded yet.
         try verify(sha: "bbbb", against: lockEntry(sha: nil))
+    }
+
+    // MARK: - Install confirmation
+
+    @Test("Confirmation is skipped only for the locked source, plugin, version and checksum")
+    func confirmationRequiredForNewCode() {
+        // First install: Preferences Install, `sbar plugins install`, or a new plugins.yml entry.
+        #expect(PluginInstallConfirmation.isRequired(for: candidate(), lockEntry: nil))
+        // Update: `latest` moved on, the Update button, or a changed pin in plugins.yml.
+        #expect(PluginInstallConfirmation.isRequired(
+            for: candidate(version: "1.3.0"), lockEntry: lockEntry(sha: "aaaa")
+        ))
+        // Restore of the locked version (e.g. the bundle is missing from the plugins directory).
+        #expect(!PluginInstallConfirmation.isRequired(for: candidate(), lockEntry: lockEntry(sha: "aaaa")))
+        #expect(!PluginInstallConfirmation.isRequired(
+            for: candidate(), lockEntry: lockEntry(version: "v1.2.0", sha: "aaaa")
+        ))
+        // Entry migrated from the registry: version known, checksum not recorded yet. The first
+        // download may already be a replaced asset, so it is approved like new code.
+        #expect(PluginInstallConfirmation.isRequired(for: candidate(), lockEntry: lockEntry(sha: nil)))
+        // Same version, different zip (a sync never gets here: the pin check fails first).
+        #expect(PluginInstallConfirmation.isRequired(for: candidate(sha: "bbbb"), lockEntry: lockEntry(sha: "aaaa")))
+        // Same version and zip recorded for another source.
+        #expect(PluginInstallConfirmation.isRequired(
+            for: candidate(repo: "other"), lockEntry: lockEntry(sha: "aaaa")
+        ))
+        // The locked version, but another version is installed: a change, so it asks.
+        #expect(PluginInstallConfirmation.isRequired(
+            for: candidate(), lockEntry: lockEntry(sha: "aaaa"), installedVersion: "1.1.0"
+        ))
+        // The locked version is already installed (its folder was damaged): a restore.
+        #expect(!PluginInstallConfirmation.isRequired(
+            for: candidate(), lockEntry: lockEntry(sha: "aaaa"), installedVersion: "v1.2.0"
+        ))
+    }
+
+    @Test("Declining the confirmation stops the install; the request names the plugin, repo, versions and hash")
+    func declinedConfirmationThrows() async throws {
+        let confirmer = FakeConfirmer(answer: false)
+        let env = makeTempEnv(confirmer: confirmer)
+        defer { env.cleanup() }
+        let sha = String(repeating: "ab", count: 32)
+
+        await #expect(throws: PluginsManagerError.self) {
+            try await env.manager.checkBeforeInstall(
+                candidate(version: "1.3.0", sha: sha),
+                lockEntry: lockEntry(sha: "aaaa")
+            )
+        }
+
+        let request = try #require(confirmer.requests.first)
+        #expect(confirmer.requests.count == 1)
+        #expect(request.pluginID == "com.user.a")
+        #expect(request.repository == "user/a")
+        #expect(request.version == "1.3.0")
+        #expect(request.previousVersion == "1.2.0")
+        #expect(request.shortSHA256 == "abababababab")
+    }
+
+    @Test("Accepting the confirmation lets the install continue")
+    func acceptedConfirmationContinues() async throws {
+        let confirmer = FakeConfirmer(answer: true)
+        let env = makeTempEnv(confirmer: confirmer)
+        defer { env.cleanup() }
+
+        try await env.manager.checkBeforeInstall(candidate(), lockEntry: nil)
+
+        #expect(confirmer.requests.count == 1)
+        #expect(confirmer.requests.first?.previousVersion == nil)
+    }
+
+    @Test("A locked version is not confirmed, and a checksum mismatch fails before asking")
+    func lockedVersionNotConfirmed() async throws {
+        let confirmer = FakeConfirmer(answer: false)
+        let env = makeTempEnv(confirmer: confirmer)
+        defer { env.cleanup() }
+
+        try await env.manager.checkBeforeInstall(candidate(sha: "aaaa"), lockEntry: lockEntry(sha: "aaaa"))
+        await #expect(throws: PluginsManagerError.self) {
+            try await env.manager.checkBeforeInstall(candidate(sha: "bbbb"), lockEntry: lockEntry(sha: "aaaa"))
+        }
+
+        #expect(confirmer.requests.isEmpty)
     }
 
     // MARK: - remove guards
