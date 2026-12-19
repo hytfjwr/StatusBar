@@ -101,6 +101,28 @@ struct InstallResult {
     let zipSHA256: String
     /// URL the zip was downloaded from (typically objects.githubusercontent.com).
     let assetURL: String
+    /// The plugins-lock.yml entry the install recorded as its intended new state; nil when the
+    /// install was not given a lock context.
+    let lockEntry: PluginsLockEntry?
+    /// An installed bundle was replaced (an update), rather than a new one placed.
+    let replacedExisting: Bool
+}
+
+// MARK: - PlacedPlugin
+
+/// What `installFromZipData` placed.
+struct PlacedPlugin {
+    let record: InstalledPluginRecord
+    let lockEntry: PluginsLockEntry?
+    let replacedExisting: Bool
+}
+
+// MARK: - PluginDownload
+
+/// Where a downloaded zip came from, for the plugins-lock.yml entry an install records.
+struct PluginDownload {
+    let assetURL: String
+    let zipSHA256: String
 }
 
 // MARK: - InstallCandidate
@@ -146,7 +168,7 @@ struct PluginInstallLimits {
 final class GitHubPluginInstaller {
     static let shared = GitHubPluginInstaller()
 
-    private let pluginsDirectory: URL
+    let pluginsDirectory: URL
     private let store: PluginStore
     private let client: any PluginHTTPClient
     let limits: PluginInstallLimits
@@ -201,11 +223,14 @@ final class GitHubPluginInstaller {
     ///     aborts the install.
     ///   - confirm: Runs after the bundle is extracted and validated, before anything in the plugins
     ///     directory changes (e.g. to ask the user). Throwing aborts the install.
+    ///   - lock: The plugins-lock.yml entry the caller is about to replace, so undoing an update
+    ///     (it fails to load, or cannot be recorded) puts it back with the previous bundle.
     func install(
         from repository: GitHubRepository,
         version: String? = nil,
         verifyZip: ((_ version: String, _ zipSHA256: String) throws -> Void)? = nil,
-        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil
+        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil,
+        lock: PluginLockContext? = nil
     ) async throws -> InstallResult {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Installing plugin from \(owner)/\(repo) (version: \(version ?? "latest"))")
@@ -225,19 +250,24 @@ final class GitHubPluginInstaller {
         let releaseVersion = Self.normalizeVersion(release.tagName)
         try verifyZip?(releaseVersion, zipSHA256)
 
-        let record = try await installFromZipData(
+        let placed = try await installFromZipData(
             zipData: zipData,
             assetName: asset.name,
             owner: owner,
             repo: repo,
-            resolvedVersion: releaseVersion
+            resolvedVersion: releaseVersion,
+            lock: lock,
+            download: PluginDownload(assetURL: asset.browserDownloadURL, zipSHA256: zipSHA256)
         ) { manifest in
             try await confirm?(InstallCandidate(
                 pluginID: manifest.id, owner: owner, repo: repo, version: releaseVersion, zipSHA256: zipSHA256
             ))
         }
 
-        return InstallResult(record: record, zipSHA256: zipSHA256, assetURL: asset.browserDownloadURL)
+        return InstallResult(
+            record: placed.record, zipSHA256: zipSHA256, assetURL: asset.browserDownloadURL,
+            lockEntry: placed.lockEntry, replacedExisting: placed.replacedExisting
+        )
     }
 
     /// Install (or re-install) a plugin using a lockfile entry. Downloads from the recorded
@@ -252,8 +282,9 @@ final class GitHubPluginInstaller {
         resolvedVersion: String,
         pluginID: String,
         beforeExtracting: (() throws -> Void)? = nil,
-        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil
-    ) async throws -> InstalledPluginRecord {
+        confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil,
+        lock: PluginLockContext? = nil
+    ) async throws -> InstallResult {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Restoring \(owner)/\(repo) @ \(resolvedVersion) from lockfile")
         try Self.checkAssetURL(assetURL, owner: owner, repo: repo)
@@ -268,12 +299,14 @@ final class GitHubPluginInstaller {
 
         // Asset name is unused beyond logging; derive a reasonable label from the URL.
         let assetName = URL(string: assetURL)?.lastPathComponent ?? "plugin.statusplugin.zip"
-        return try await installFromZipData(
+        let placed = try await installFromZipData(
             zipData: zipData,
             assetName: assetName,
             owner: owner,
             repo: repo,
-            resolvedVersion: resolvedVersion
+            resolvedVersion: resolvedVersion,
+            lock: lock,
+            download: PluginDownload(assetURL: assetURL, zipSHA256: actualSHA)
         ) { manifest in
             guard manifest.id == pluginID else {
                 throw GitHubPluginError.lockedPluginMismatch(expected: pluginID, found: manifest.id)
@@ -282,17 +315,26 @@ final class GitHubPluginInstaller {
                 pluginID: manifest.id, owner: owner, repo: repo, version: resolvedVersion, zipSHA256: actualSHA
             ))
         }
+        return InstallResult(
+            record: placed.record, zipSHA256: actualSHA, assetURL: assetURL,
+            lockEntry: placed.lockEntry, replacedExisting: placed.replacedExisting
+        )
     }
 
-    /// Shared install pipeline: extract, validate, place on disk, register in the store.
+    /// Shared install pipeline: extract, validate, place on disk, register in the store. Every
+    /// step from placement on is recorded in `PluginUpdateBackups`; a failure here undoes it. With
+    /// a `lock` context the caller writes plugins-lock.yml and then marks the metadata committed;
+    /// without one the registry is all the metadata there is, so it is marked committed here.
     func installFromZipData(
         zipData: Data,
         assetName: String,
         owner: String,
         repo: String,
         resolvedVersion: String,
+        lock: PluginLockContext? = nil,
+        download: PluginDownload? = nil,
         beforePlacing: (@MainActor (DylibPluginManifest) async throws -> Void)? = nil
-    ) async throws -> InstalledPluginRecord {
+    ) async throws -> PlacedPlugin {
         let (pluginBundle, tempDir) = try await extractAndValidate(zipData: zipData, assetName: assetName)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -304,32 +346,34 @@ final class GitHubPluginInstaller {
             try checkOwnership(of: manifest.id, owner: owner, repo: repo)
         }
         let bundleName = try bundleName(for: manifest)
-        let previousRecord = store.record(forID: manifest.id)
-        let destURL = try placeBundle(pluginBundle, named: bundleName, pluginID: manifest.id, previousRecord: previousRecord)
-        let record: InstalledPluginRecord
-        do {
-            record = try registerRecord(
-                manifest: manifest, destURL: destURL,
-                owner: owner, repo: repo, releaseVersion: resolvedVersion
+        let record = newRecord(manifest: manifest, bundleName: bundleName, owner: owner, repo: repo, version: resolvedVersion)
+        let lockEntry = lock.map {
+            $0.newEntry ?? PluginsLockEntry(
+                source: $0.source, resolvedVersion: resolvedVersion, pluginID: manifest.id, bundleName: record.bundleName,
+                assetURL: download?.assetURL, zipSHA256: download?.zipSHA256, resolvedAt: Date()
             )
-        } catch {
-            switch PluginUpdateBackups.shared.rollBack(destURL) {
-            case .noBackup:
-                // First install: nothing to restore, so take the half-installed plugin away.
-                try? FileManager.default.removeItem(at: destURL)
-                try? store.remove(id: manifest.id)
-                throw error
-            case .restored:
-                throw error
-            case let .failed(pluginID, restoreError):
-                throw PluginUpdateError.restoreFailed(
-                    pluginID: pluginID, reason: error.localizedDescription,
-                    restoreError: restoreError.localizedDescription
-                )
+        }
+        let intent = PendingPluginUpdate(
+            pluginID: manifest.id, bundleFolder: "\(bundleName).statusplugin", backupFolder: nil, phase: .staged,
+            previousRecord: store.record(forID: manifest.id), lockSource: lock?.source,
+            previousLockEntry: lock?.previousEntry, newRecord: record, newLockEntry: lockEntry, earlierLockEntries: []
+        )
+        let placement = try placeBundle(pluginBundle, intent: intent, lockStore: lock?.store)
+        do {
+            try store.add(record)
+            if lock == nil {
+                try PluginUpdateBackups.shared.markMetadataCommitted(placement.destURL)
             }
+        } catch {
+            throw Self.undoPlacement(at: placement.destURL, after: error)
         }
         logger.info("Installed plugin \(manifest.name) v\(resolvedVersion)")
-        return record
+        return PlacedPlugin(record: record, lockEntry: lockEntry, replacedExisting: placement.replacedExisting)
+    }
+
+    /// Where the bundle recorded as `bundleName` is installed.
+    func bundleURL(forBundleName bundleName: String) -> URL {
+        pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
     }
 
     /// SHA-256 of a blob as a lowercase hex string.
@@ -445,41 +489,6 @@ final class GitHubPluginInstaller {
         _ = try PluginBundleChecks.dylibURL(in: pluginBundle, allowLegacyName: false)
 
         return manifest
-    }
-
-    /// Create or update the plugin store record.
-    private func registerRecord(
-        manifest: DylibPluginManifest,
-        destURL: URL,
-        owner: String,
-        repo: String,
-        releaseVersion: String
-    ) throws -> InstalledPluginRecord {
-        // Use the release tag version for the registry record.
-        // checkForUpdates() compares against tag versions, so the registry must
-        // store tag-based versions to avoid perpetual "update available" mismatches
-        // (manifest version may lag behind the tag if the plugin author forgets to bump it).
-        let normalizedURL = "https://github.com/\(owner)/\(repo)"
-        let bundleName = destURL.deletingPathExtension().lastPathComponent
-        // Look up by id only: matching on the bundle name let a different plugin take over
-        // another plugin's record when their archives used the same folder name.
-        let record: InstalledPluginRecord = if let existing = store.record(forID: manifest.id) {
-            existing.updating(
-                name: manifest.name,
-                version: releaseVersion,
-                githubURL: normalizedURL
-            )
-        } else {
-            InstalledPluginRecord(
-                id: manifest.id,
-                name: manifest.name,
-                version: releaseVersion,
-                githubURL: normalizedURL,
-                bundleName: bundleName
-            )
-        }
-        try store.add(record)
-        return record
     }
 
     // MARK: - Uninstall
@@ -1163,23 +1172,70 @@ extension GitHubPluginInstaller {
         ))
     }
 
+    /// The registry record for a placed bundle. An installed plugin's record is updated (keeping
+    /// its folder, install date and on/off setting).
+    private func newRecord(
+        manifest: DylibPluginManifest,
+        bundleName: String,
+        owner: String,
+        repo: String,
+        version releaseVersion: String
+    ) -> InstalledPluginRecord {
+        // Use the release tag version for the registry record.
+        // checkForUpdates() compares against tag versions, so the registry must
+        // store tag-based versions to avoid perpetual "update available" mismatches
+        // (manifest version may lag behind the tag if the plugin author forgets to bump it).
+        let normalizedURL = "https://github.com/\(owner)/\(repo)"
+        // Look up by id only: matching on the bundle name let a different plugin take over
+        // another plugin's record when their archives used the same folder name.
+        return if let existing = store.record(forID: manifest.id) {
+            existing.updating(
+                name: manifest.name,
+                version: releaseVersion,
+                githubURL: normalizedURL
+            )
+        } else {
+            InstalledPluginRecord(
+                id: manifest.id,
+                name: manifest.name,
+                version: releaseVersion,
+                githubURL: normalizedURL,
+                bundleName: bundleName
+            )
+        }
+    }
+
+    /// Undo a placement after `error`; the error to throw says whether the undo worked.
+    static func undoPlacement(at destURL: URL, after error: any Error) -> any Error {
+        switch PluginUpdateBackups.shared.rollBack(destURL) {
+        case .noBackup,
+             .restored:
+            error
+        case let .failed(pluginID, restoreError):
+            PluginUpdateError.restoreFailed(
+                pluginID: pluginID, reason: error.localizedDescription,
+                restoreError: restoreError.localizedDescription
+            )
+        }
+    }
+
     /// Put a validated bundle in the plugins directory without a moment where neither version is
     /// there. The bundle is staged next to the destination under a hidden name the loader skips,
     /// checked again there (moving out of the temp directory can be a copy), and swapped in with
     /// `replaceItemAt`. On an update the old bundle's own data files are carried over first (see
-    /// `carryOverDataFiles`), and the replaced version is kept until the new one loads; see
-    /// `PluginUpdateBackups`.
+    /// `carryOverDataFiles`), and the replaced version is kept as a backup until the new one is
+    /// settled. `intent` (the previous and the new state) is recorded in `PluginUpdateBackups`
+    /// before anything is moved, and the swap after.
     private func placeBundle(
         _ pluginBundle: URL,
-        named bundleName: String,
-        pluginID: String,
-        previousRecord: InstalledPluginRecord?
-    ) throws -> URL {
+        intent: PendingPluginUpdate,
+        lockStore: PluginsManifestStore?
+    ) throws -> (destURL: URL, replacedExisting: Bool) {
         let fm = FileManager.default
         try Self.createPluginsDirectory(at: pluginsDirectory)
         // Fail closed, as the loader does: a folder others can write to could already hold code.
         try DylibPluginLoader.checkPluginsDirectory(pluginsDirectory)
-        let destURL = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
+        let destURL = pluginsDirectory.appendingPathComponent(intent.bundleFolder)
         let stagingDir = pluginsDirectory.appendingPathComponent(
             "\(PluginUpdateBackups.stagingPrefix)\(UUID().uuidString)"
         )
@@ -1192,39 +1248,56 @@ extension GitHubPluginInstaller {
         let staged = try Self.findSinglePluginBundle(in: stagingDir)
         // unzip keeps the archive's permissions; the loader refuses a bundle others can write to.
         try Self.removeGroupAndWorldWrite(inBundle: staged)
+        let replacing = (try? fm.attributesOfItem(atPath: destURL.path)) != nil
         var notCarried: [String] = []
-        if fm.fileExists(atPath: destURL.path) {
+        if replacing {
             notCarried = try Self.carryOverDataFiles(from: destURL, into: staged)
         }
         _ = try validateBundle(staged)
-        defer { Self.reportNotCarriedOver(notCarried, pluginID: pluginID) }
+        defer { Self.reportNotCarriedOver(notCarried, pluginID: intent.pluginID) }
 
-        guard fm.fileExists(atPath: destURL.path) else {
-            try fm.moveItem(at: staged, to: destURL)
-            return destURL
-        }
         let backups = PluginUpdateBackups.shared
-        if backups.hasBackup(for: destURL) {
-            // An earlier update has not been loaded yet. Its backup is the version that last
-            // ran, so keep it and drop the version that never loaded.
-            _ = try fm.replaceItemAt(destURL, withItemAt: staged)
-            return destURL
-        }
+        let pending = backups.hasBackup(for: destURL)
         let backupURL = PluginUpdateBackups.backupURL(for: destURL)
-        try? fm.removeItem(at: backupURL) // left over from an earlier run
-        _ = try fm.replaceItemAt(
-            destURL,
-            withItemAt: staged,
-            backupItemName: backupURL.lastPathComponent,
-            options: .withoutDeletingBackupItem
+        if replacing, !pending {
+            try? fm.removeItem(at: backupURL) // left over from an earlier run
+        }
+        let recorded = PendingPluginUpdate(
+            pluginID: intent.pluginID, bundleFolder: intent.bundleFolder,
+            backupFolder: replacing ? backupURL.lastPathComponent : nil, phase: .staged,
+            previousRecord: intent.previousRecord, lockSource: intent.lockSource,
+            previousLockEntry: intent.previousLockEntry, newRecord: intent.newRecord,
+            newLockEntry: intent.newLockEntry, earlierLockEntries: [],
+            previousBundle: replacing ? PluginBundleIdentity(of: destURL) : nil, newBundle: PluginBundleIdentity(of: staged)
         )
-        backups.keep(
-            PluginUpdateBackups.Backup(
-                backupURL: backupURL, pluginID: pluginID, previousRecord: previousRecord, store: store
-            ),
-            for: destURL
-        )
-        return destURL
+        // On disk before the old bundle is moved aside, so a crash during the swap cannot lose it.
+        let earlier = try backups.begin(recorded, store: store, lockStore: lockStore, for: destURL)
+        do {
+            if !replacing {
+                try fm.moveItem(at: staged, to: destURL)
+            } else if pending {
+                // An earlier update has not been loaded yet. Its backup is the version that last
+                // ran, so keep it and drop the version that never loaded.
+                _ = try fm.replaceItemAt(destURL, withItemAt: staged)
+            } else {
+                _ = try fm.replaceItemAt(
+                    destURL,
+                    withItemAt: staged,
+                    backupItemName: backupURL.lastPathComponent,
+                    options: .withoutDeletingBackupItem
+                )
+            }
+        } catch {
+            backups.abandon(destURL, restoring: earlier)
+            throw error
+        }
+        backups.checkpoint(.bundleMoved, at: destURL)
+        do {
+            try backups.markSwapped(destURL)
+        } catch {
+            throw Self.undoPlacement(at: destURL, after: error)
+        }
+        return (destURL, replacing)
     }
 }
 
@@ -1252,125 +1325,6 @@ enum PluginUpdateError: Error, LocalizedError {
             "The installed version keeps \(name) in its folder, which is larger than"
                 + " \(GitHubPluginError.formatBytes(limit)) and so is not copied to the new version."
                 + " The update was not installed, so the installed version and its files are unchanged."
-        }
-    }
-}
-
-// MARK: - PluginUpdateBackups
-
-/// Previous versions kept while an update waits to be loaded. The installer keeps one when it
-/// swaps a new bundle over an old one; the loader drops it once the new bundle loads, or puts
-/// the old bundle and its registry record back when the new one fails to load. Kept in memory
-/// only: after a restart the new bundle stays, and `removeLeftovers` deletes stale copies.
-@MainActor
-final class PluginUpdateBackups {
-    static let shared = PluginUpdateBackups()
-
-    struct Backup {
-        let backupURL: URL
-        let pluginID: String
-        /// Registry record before the update; nil when the replaced folder had none.
-        let previousRecord: InstalledPluginRecord?
-        let store: PluginStore
-        /// The old bundle is back in place; only its registry record still needs restoring.
-        var bundleRestored = false
-    }
-
-    /// How putting the previous version back went.
-    enum RestoreOutcome {
-        /// There was no update waiting: nothing to put back.
-        case noBackup
-        case restored(pluginID: String)
-        /// The backup is still tracked (and on disk unless it was already moved back), so a
-        /// later attempt or an uninstall can deal with it.
-        case failed(pluginID: String, error: any Error)
-    }
-
-    /// Hidden names the loader skips: its scan only picks up `*.statusplugin`.
-    nonisolated static let stagingPrefix = ".staging-"
-    nonisolated static let backupSuffix = ".previous"
-
-    private var backups: [String: Backup] = [:]
-
-    nonisolated static func backupURL(for bundleURL: URL) -> URL {
-        bundleURL.deletingLastPathComponent()
-            .appendingPathComponent(".\(bundleURL.lastPathComponent)\(backupSuffix)")
-    }
-
-    private static func key(_ bundleURL: URL) -> String {
-        bundleURL.standardizedFileURL.path
-    }
-
-    func hasBackup(for bundleURL: URL) -> Bool {
-        backups[Self.key(bundleURL)] != nil
-    }
-
-    func keep(_ backup: Backup, for bundleURL: URL) {
-        backups[Self.key(bundleURL)] = backup
-    }
-
-    /// The new bundle loaded: the old one is no longer needed.
-    func commit(_ bundleURL: URL) {
-        guard let backup = backups.removeValue(forKey: Self.key(bundleURL)) else {
-            return
-        }
-        try? FileManager.default.removeItem(at: backup.backupURL)
-    }
-
-    /// Put the old bundle and its registry record back. The backup stays tracked until both are
-    /// back, so a failure never loses the only copy of the version that last worked.
-    func rollBack(_ bundleURL: URL) -> RestoreOutcome {
-        let key = Self.key(bundleURL)
-        guard var backup = backups[key] else {
-            return .noBackup
-        }
-        do {
-            if !backup.bundleRestored {
-                _ = try FileManager.default.replaceItemAt(bundleURL, withItemAt: backup.backupURL)
-                backup.bundleRestored = true
-                backups[key] = backup
-            }
-            if let previous = backup.previousRecord {
-                try backup.store.add(previous)
-            } else {
-                try backup.store.remove(id: backup.pluginID)
-            }
-        } catch {
-            logger.error("Failed to restore the previous version of \(backup.pluginID): \(error.localizedDescription)")
-            return .failed(pluginID: backup.pluginID, error: error)
-        }
-        backups.removeValue(forKey: key)
-        logger.warning("Restored the previous version of \(backup.pluginID)")
-        return .restored(pluginID: backup.pluginID)
-    }
-
-    /// The plugin was uninstalled: its backup goes too.
-    func discard(_ bundleURL: URL) {
-        guard let backup = backups.removeValue(forKey: Self.key(bundleURL)) else {
-            return
-        }
-        try? FileManager.default.removeItem(at: backup.backupURL)
-    }
-
-    /// Delete staging folders and backups left by an install that did not finish (the app quit
-    /// or crashed). Called once at startup, before anything is installed. Only folders named the
-    /// way the installer names them are removed; anything else that merely starts the same way
-    /// (a local plugin, a user's file) is left alone.
-    nonisolated static func removeLeftovers(in pluginsDirectory: URL) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: pluginsDirectory.path) else {
-            return
-        }
-        // Staging folders are the prefix and a UUID; backups are `.<bundle name>.statusplugin.previous`.
-        let staging = /^\.staging-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/
-        let backup = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]*\.statusplugin\.previous$/
-        for name in names where name.wholeMatch(of: staging) != nil || name.wholeMatch(of: backup) != nil {
-            let url = pluginsDirectory.appendingPathComponent(name)
-            // Not followed: a link with an installer-like name is not the installer's.
-            guard (try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory else {
-                continue
-            }
-            try? fm.removeItem(at: url)
         }
     }
 }

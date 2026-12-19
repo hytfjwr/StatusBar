@@ -86,7 +86,8 @@ struct PluginsInstallConfirmationTests {
         env.confirmer.answer = false
         let result = try await env.manager.sync()
 
-        #expect(result.updated == [Self.id])
+        // Nothing was in its folder, so it counts as installed again.
+        #expect(result.installed == [Self.id])
         #expect(env.confirmer.requests.count == 1)
         #expect(env.installedVersion(Self.id) == "1.0.0")
     }
@@ -208,7 +209,7 @@ struct PluginsInstallConfirmationTests {
 
         let result = try await env.manager.sync(frozen: frozen)
 
-        #expect(result.installed + result.updated == [Self.id])
+        #expect(result.installed == [Self.id])
         #expect(result.errors.isEmpty)
         #expect(env.confirmer.requests.isEmpty)
         #expect(env.installedVersion(Self.id) == "1.0.0")

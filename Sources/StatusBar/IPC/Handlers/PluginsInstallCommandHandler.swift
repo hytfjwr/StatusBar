@@ -43,10 +43,7 @@ struct PluginsInstallCommandHandler: CommandHandling {
         // from disk, throwing away graph buffers, popup state, and other in-memory state —
         // surprising behavior for an idempotent `sbar plugins install` re-run.
         if result.action != .skipped {
-            let bundleURL = Self.bundleURL(for: record)
-            let activation = DylibPluginLoader.shared.activate(
-                pluginID: record.id, bundleURL: bundleURL, enabled: record.enabled, into: .shared
-            )
+            let activation = await manager.activate(record)
             // After an undone update the registry holds the version that was put back; the
             // message says so instead of reporting the new one.
             let previous = manager.pluginStore.record(forID: record.id)?.version
@@ -66,11 +63,5 @@ struct PluginsInstallCommandHandler: CommandHandling {
             source: source,
             installedAt: record.installedAt
         ))
-    }
-
-    static func bundleURL(for record: InstalledPluginRecord) -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/statusbar/plugins")
-            .appendingPathComponent("\(record.bundleName).statusplugin")
     }
 }

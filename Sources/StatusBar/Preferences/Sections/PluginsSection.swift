@@ -185,7 +185,6 @@ struct PluginsSection: View {
             Toggle("", isOn: Binding(
                 get: { plugin.enabled },
                 set: { newValue in
-                    store.setEnabled(newValue, for: plugin.id)
                     togglePlugin(plugin, enabled: newValue)
                 }
             ))
@@ -364,7 +363,7 @@ extension PluginsSection {
                     isInstalling = false
                     return
                 }
-                let activation = activate(record)
+                let activation = await manager.activate(record)
                 if let problem = failureMessage(activation, record: record) {
                     installError = "Update failed: \(problem)"
                 } else if case .disabled = activation {
@@ -403,7 +402,7 @@ extension PluginsSection {
                     return
                 }
                 // Load it now; an older version that is running is reloaded, not loaded twice.
-                let activation = activate(record)
+                let activation = await manager.activate(record)
                 if let problem = failureMessage(activation, record: record) {
                     installError = problem
                 } else if case .disabled = activation {
@@ -436,7 +435,7 @@ extension PluginsSection {
                     guard let record = store.record(forID: pluginID) else {
                         continue
                     }
-                    if let problem = failureMessage(activate(record), record: record) {
+                    if let problem = await failureMessage(manager.activate(record), record: record) {
                         result.recordActivationFailure(pluginID: pluginID, message: problem)
                     }
                 }
@@ -457,20 +456,6 @@ extension PluginsSection {
         }
     }
 
-    private func pluginBundleURL(for record: InstalledPluginRecord) -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/statusbar/plugins")
-            .appendingPathComponent("\(record.bundleName).statusplugin")
-    }
-
-    /// Load (or reload) a plugin that was just installed or updated, unless it is turned off.
-    private func activate(_ record: InstalledPluginRecord) -> PluginActivation {
-        DylibPluginLoader.shared.activate(
-            pluginID: record.id, bundleURL: pluginBundleURL(for: record), enabled: record.enabled,
-            into: WidgetRegistry.shared
-        )
-    }
-
     /// What went wrong when `record`'s new version is not running, naming the version the
     /// registry holds after an update was undone.
     private func failureMessage(_ activation: PluginActivation, record: InstalledPluginRecord) -> String? {
@@ -479,34 +464,35 @@ extension PluginsSection {
         )
     }
 
+    /// Turning a plugin on or off waits for a sync or install in progress (the manager's queue),
+    /// so it never loads, or keeps, an update whose files are not recorded yet.
     private func togglePlugin(_ plugin: InstalledPluginRecord, enabled: Bool) {
         let loader = DylibPluginLoader.shared
         let registry = WidgetRegistry.shared
 
-        if enabled {
-            // If not loaded yet, load from disk
-            if !loader.isLoaded(plugin.id) {
-                do {
-                    try loader.load(bundleURL: pluginBundleURL(for: plugin), into: registry)
-                    registry.finalizeRegistration()
-                } catch {
-                    print("[PluginsSection] Failed to load plugin: \(error.localizedDescription)")
-                    needsRestart = true
-                    return
+        Task {
+            let activation: PluginActivation?
+            do {
+                activation = try await manager.setEnabled(enabled, pluginID: plugin.id)
+            } catch {
+                installError = "Could not turn \(plugin.name) \(enabled ? "on" : "off"): \(error.localizedDescription)"
+                return
+            }
+            if let activation, let problem = failureMessage(activation, record: plugin) {
+                installError = problem
+                return
+            }
+            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
+            for widgetID in loader.widgetIDs(for: plugin.id) {
+                if enabled {
+                    // Show and start widgets
+                    registry.setVisible(true, for: widgetID)
+                    allWidgets.first { $0.id == widgetID }?.start()
+                } else {
+                    // Stop and hide widgets
+                    allWidgets.first { $0.id == widgetID }?.stop()
+                    registry.setVisible(false, for: widgetID)
                 }
-            }
-            // Show and start widgets
-            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widgetID in loader.widgetIDs(for: plugin.id) {
-                registry.setVisible(true, for: widgetID)
-                allWidgets.first { $0.id == widgetID }?.start()
-            }
-        } else {
-            // Stop and hide widgets
-            let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
-            for widgetID in loader.widgetIDs(for: plugin.id) {
-                allWidgets.first { $0.id == widgetID }?.stop()
-                registry.setVisible(false, for: widgetID)
             }
         }
     }

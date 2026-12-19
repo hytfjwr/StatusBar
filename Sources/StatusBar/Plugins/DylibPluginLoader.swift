@@ -47,6 +47,8 @@ enum PluginLoadError: Error, LocalizedError {
     case duplicateBundle(id: String, bundle: String, recordedBundle: String)
     /// The bundle, its manifest or its dylib belongs to another user or others can write to it.
     case unsafeOwnership(path: String)
+    /// An install or update of the plugin is not settled (`PluginTransactionError`).
+    case updateNotSettled(String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -85,6 +87,8 @@ enum PluginLoadError: Error, LocalizedError {
         case let .unsafeOwnership(path):
             return "\(path) belongs to another user or other users can write to it, so the plugin was not loaded."
                 + " If you installed this plugin, run: chmod -R go-w on its folder, or reinstall it."
+        case let .updateNotSettled(message):
+            return message
         case let .duplicateBundle(id, bundle, recordedBundle):
             return "plugins/\(bundle).statusplugin holds \(id), which is installed as plugins/\(recordedBundle)"
                 + ".statusplugin, so only that copy is used. Remove one of them."
@@ -208,11 +212,20 @@ final class DylibPluginLoader {
 
     /// Scan the plugins directory and load all valid .statusplugin bundles.
     func loadAll(into registry: WidgetRegistry) {
-        loadAll(into: registry, pluginsDirectory: pluginsDirectory, store: .shared)
+        loadAll(into: registry, pluginsDirectory: pluginsDirectory, store: .shared, lockStore: .shared)
     }
 
-    /// `loadAll(into:)` for a given directory and registry; tests use their own.
-    func loadAll(into registry: WidgetRegistry, pluginsDirectory dir: URL, store: PluginStore) {
+    /// `loadAll(into:)` for a given directory, registry and lock file; tests use their own.
+    /// Installs and updates a previous run left unfinished (see `PluginUpdateBackups`) are settled
+    /// here: one that got as far as its metadata is loaded in its new version, and when that fails
+    /// its previous bundle, registry record and lock entry are put back and the previous version
+    /// is loaded instead; one that did not is undone before anything loads.
+    func loadAll(
+        into registry: WidgetRegistry,
+        pluginsDirectory dir: URL,
+        store: PluginStore,
+        lockStore: PluginsManifestStore
+    ) {
         let fm = FileManager.default
         loadResults = []
 
@@ -227,8 +240,6 @@ final class DylibPluginLoader {
             Self.postDeferredToast(title: "Plugins not loaded", message: error.localizedDescription)
             return
         }
-        PluginUpdateBackups.removeLeftovers(in: dir)
-
         do {
             try store.load()
         } catch {
@@ -237,6 +248,7 @@ final class DylibPluginLoader {
             logger.error("Plugin store corrupted — skipping all plugin loading: \(error.localizedDescription)")
             return
         }
+        Self.recoverPendingUpdates(in: dir, store: store, lockStore: lockStore)
 
         let contents: [URL]
         do {
@@ -285,6 +297,27 @@ final class DylibPluginLoader {
         }
     }
 
+    /// Settle what an earlier run left unfinished, then clean up. The cleanup comes after the
+    /// recovery, which says which backups are still needed; when the record cannot be read nothing
+    /// is deleted, and plugins with a kept previous version are refused when loaded.
+    private static func recoverPendingUpdates(in dir: URL, store: PluginStore, lockStore: PluginsManifestStore) {
+        if let neededBackups = PluginUpdateBackups.shared.recoverPending(in: dir, store: store, lockStore: lockStore) {
+            PluginUpdateBackups.removeLeftovers(in: dir, keeping: neededBackups)
+            let failures = PluginUpdateBackups.shared.recoveryFailures(in: dir)
+            if !failures.isEmpty {
+                postDeferredToast(
+                    title: "Plugin updates not finished",
+                    message: "These plugins are not loaded: " + failures.joined(separator: " ")
+                )
+            }
+        } else {
+            postDeferredToast(
+                title: "Plugin updates not finished",
+                message: PluginTransactionError.journalUnreadable("it is damaged or not a file").localizedDescription
+            )
+        }
+    }
+
     /// Deferred: loadAll runs before the bar window that anchors the toast tray exists.
     private static func postDeferredToast(title: String, message: String) {
         Task { @MainActor in
@@ -307,25 +340,46 @@ final class DylibPluginLoader {
     ) -> PluginLoadResult? {
         let bundleName = bundleURL.deletingPathExtension().lastPathComponent
         do {
-            let manifest = try load(bundleURL: bundleURL, into: registry)
+            let manifest: DylibPluginManifest
+            do {
+                manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
+            } catch let PluginUpdateError.rolledBack(pluginID, reason) {
+                // An update left pending by the last run did not load; its previous version is
+                // back in place, so load that.
+                logger.warning("Update of \(pluginID) did not load and was undone: \(reason)")
+                Self.postDeferredToast(
+                    title: "Plugin update undone",
+                    message: "\(pluginID) did not load in its new version, so the previous one was restored. \(reason)"
+                )
+                manifest = try load(bundleURL: bundleURL, into: registry)
+            }
             syncStoreRecord(for: bundleName, manifest: manifest, store: store)
             return PluginLoadResult(manifest: manifest, error: nil)
-        } catch let error as PluginLoadError {
-            let manifestURL = bundleURL.appendingPathComponent("manifest.json")
-            let manifest = try? readManifest(at: manifestURL, followLinks: false)
-            let fallback = manifest ?? DylibPluginManifest(
-                id: bundleName,
-                name: bundleName,
-                version: "unknown",
-                statusBarKitVersion: "unknown",
-                swiftVersion: "unknown"
+        } catch let error as PluginTransactionError {
+            logger.error("Not loading \(bundleName): \(error.localizedDescription)")
+            return PluginLoadResult(
+                manifest: fallbackManifest(bundleURL), error: .updateNotSettled(error.localizedDescription)
             )
+        } catch let error as PluginLoadError {
             logger.error("Failed to load \(bundleName): \(error.localizedDescription)")
-            return PluginLoadResult(manifest: fallback, error: error)
+            return PluginLoadResult(manifest: fallbackManifest(bundleURL), error: error)
         } catch {
             logger.error("Unexpected error loading \(bundleURL.lastPathComponent): \(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// The bundle's manifest for a load result, or a stand-in named after the folder.
+    private func fallbackManifest(_ bundleURL: URL) -> DylibPluginManifest {
+        let bundleName = bundleURL.deletingPathExtension().lastPathComponent
+        let manifestURL = bundleURL.appendingPathComponent("manifest.json")
+        return (try? readManifest(at: manifestURL, followLinks: false)) ?? DylibPluginManifest(
+            id: bundleName,
+            name: bundleName,
+            version: "unknown",
+            statusBarKitVersion: "unknown",
+            swiftVersion: "unknown"
+        )
     }
 
     /// A folder without a record that holds the id of a plugin recorded in another folder: a copy
@@ -455,36 +509,27 @@ final class DylibPluginLoader {
 
     // MARK: - Load Single
 
-    /// Load a single plugin bundle and register its widgets.
-    /// Returns the manifest on success. When the bundle was just updated, a failure puts the
-    /// previous version back on disk (it is not loaded here) and throws `PluginUpdateError`; a
-    /// success drops the previous version.
+    /// Load a single plugin bundle and register its widgets. This never settles a pending update
+    /// (see `loadSettlingUpdate`): a bundle whose install or update is mid-way, or could not be
+    /// undone, is refused.
     @discardableResult
     func load(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
         // Every load from the plugins directory, not only the startup scan: turning a plugin on
         // in Preferences loads it too.
         try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
-        let manifest: DylibPluginManifest
-        do {
-            manifest = try loadBundleContents(bundleURL: bundleURL, into: registry)
-        } catch let PluginLoadError.duplicatePluginID(id) {
-            // Another copy of this plugin is running: that says nothing about the update.
-            throw PluginLoadError.duplicatePluginID(id)
-        } catch {
-            switch PluginUpdateBackups.shared.rollBack(bundleURL) {
-            case .noBackup:
-                throw error
-            case let .restored(pluginID):
-                throw PluginUpdateError.rolledBack(pluginID: pluginID, reason: error.localizedDescription)
-            case let .failed(pluginID, restoreError):
-                throw PluginUpdateError.restoreFailed(
-                    pluginID: pluginID, reason: error.localizedDescription,
-                    restoreError: restoreError.localizedDescription
-                )
-            }
+        try PluginUpdateBackups.shared.checkLoadAllowed(bundleURL)
+        return try loadBundleContents(bundleURL: bundleURL, into: registry)
+    }
+
+    /// Load a bundle and settle its pending update, if any (`PluginUpdateBackups.settle`): an
+    /// update whose metadata is committed is kept when it loads; when it fails, the previous
+    /// version is put back on disk (it is not loaded here) and `PluginUpdateError` is thrown.
+    @discardableResult
+    func loadSettlingUpdate(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+        try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
+        return try PluginUpdateBackups.shared.settle(bundleURL) {
+            try loadBundleContents(bundleURL: bundleURL, into: registry)
         }
-        PluginUpdateBackups.shared.commit(bundleURL)
-        return manifest
     }
 
     private func loadBundleContents(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
@@ -654,7 +699,7 @@ final class DylibPluginLoader {
         // Tear down old plugin and dylib, then load the new version
         teardown(pluginID: pluginID)
         do {
-            let manifest = try load(bundleURL: bundleURL, into: registry)
+            let manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
             logger.info("Hot-reloaded plugin: \(manifest.name) v\(manifest.version)")
             return manifest
         } catch let PluginUpdateError.rolledBack(id, reason) {
@@ -684,7 +729,7 @@ final class DylibPluginLoader {
             let manifest = if isLoaded(pluginID) {
                 try reload(pluginID: pluginID, bundleURL: bundleURL, into: registry)
             } else {
-                try load(bundleURL: bundleURL, into: registry)
+                try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
             }
             startWidgets(of: pluginID, in: registry)
             return .loaded(manifest)

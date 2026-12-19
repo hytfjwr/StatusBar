@@ -244,12 +244,43 @@ final class PluginsManager {
     private func runSync(frozen: Bool) async throws -> PluginsSyncResult {
         let manifest = manifestStore.currentManifest
         let lock = manifestStore.currentLock
+        try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
         try checkManifestDeclared()
         try Self.checkSources(manifest: manifest, lock: lock)
 
         var result = PluginsSyncResult()
-        var newLockEntries: [PluginsLockEntry] = []
+        var placed: [EntryOutcome] = []
+        do {
+            let newLockEntries = try await applyEntries(
+                manifest: manifest, lock: lock, frozen: frozen, result: &result, placed: &placed
+            )
+            let keptEntries = try uninstallDrift(manifest: manifest, lock: lock, result: &result)
+            // Rewrite the lock only when it changed: a sync that skipped or declined everything
+            // leaves the file (or its absence) as it was.
+            let newLock = PluginsLock(plugins: newLockEntries + keptEntries)
+            if newLock != lock {
+                try manifestStore.saveLock(newLock)
+            }
+            try commitPlacements(placed)
+        } catch {
+            // The new versions are not recorded: put back what they replaced (frozen or not).
+            undoPlacements(placed)
+            throw error
+        }
+        isDirty = false
+        return result
+    }
 
+    /// Apply each plugins.yml entry; returns the lock entries to write. `placed` collects the
+    /// installs and updates, for `undoPlacements` if the sync cannot be recorded.
+    private func applyEntries(
+        manifest: PluginsManifest,
+        lock: PluginsLock,
+        frozen: Bool,
+        result: inout PluginsSyncResult,
+        placed: inout [EntryOutcome]
+    ) async throws -> [PluginsLockEntry] {
+        var newLockEntries: [PluginsLockEntry] = []
         for entry in manifest.plugins {
             do {
                 let outcome = try await applyEntry(entry, lock: lock, frozen: frozen)
@@ -259,8 +290,10 @@ final class PluginsManager {
                     result.skipped.append(outcome.lockEntry.pluginID)
                 case .installed:
                     result.installed.append(outcome.lockEntry.pluginID)
+                    placed.append(outcome)
                 case .updated:
                     result.updated.append(outcome.lockEntry.pluginID)
+                    placed.append(outcome)
                 }
             } catch {
                 // The user edited plugins.yml or plugins-lock.yml meanwhile: stop before anything
@@ -281,48 +314,7 @@ final class PluginsManager {
                 }
             }
         }
-
-        // Drift: registry has non-local plugins that are not declared in plugins.yml → uninstall.
-        // GitHub repository names are case-insensitive, so normalize for comparison. A plugin this
-        // sync installed or updated is never removed here, whatever its record says.
-        let declaredSources = Set(manifest.plugins.map(\.sourceKey))
-        // A declined or failed entry may be the replacement for an undeclared plugin (the source
-        // was edited to point at a new repository): keep the old plugin and its pin until a sync
-        // goes through, so declining leaves the installation as it was.
-        let postponeRemovals = !result.declined.isEmpty || !result.errors.isEmpty
-        if postponeRemovals {
-            newLockEntries += lock.plugins.filter { !declaredSources.contains($0.sourceKey) }
-        }
-        let placed = Set(result.installed + result.updated)
-        for record in pluginStore.plugins where !record.isLocal && !placed.contains(record.id) {
-            guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
-                  !declaredSources.contains(PluginsManifestEntry.sourceKey(source))
-            else {
-                continue
-            }
-            if postponeRemovals {
-                result.postponedRemovals.append(record.id)
-                continue
-            }
-            try manifestStore.ensureUnchanged()
-            do {
-                try installer.uninstall(pluginID: record.id)
-                DylibPluginLoader.shared.markForRemoval(pluginID: record.id, from: WidgetRegistry.shared)
-                result.uninstalled.append(record.id)
-            } catch {
-                logger.error("Failed to uninstall drift plugin \(record.id): \(error.localizedDescription)")
-                result.errors.append((source: source, message: error.localizedDescription))
-            }
-        }
-
-        // Rewrite the lock only when it changed: a sync that skipped or declined everything leaves
-        // the file (or its absence) as it was.
-        let newLock = PluginsLock(plugins: newLockEntries)
-        if newLock != lock {
-            try manifestStore.saveLock(newLock)
-        }
-        isDirty = false
-        return result
+        return newLockEntries
     }
 
     // MARK: - GUI helpers
@@ -347,6 +339,7 @@ final class PluginsManager {
     }
 
     private func unsafeAdd(source: String, version: String) async throws -> AddResult {
+        try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
         try checkManifestDeclared()
         let entry = PluginsManifestEntry(source: source, version: version)
         guard entry.parseGitHubSource() != nil else {
@@ -356,22 +349,33 @@ final class PluginsManager {
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         // Install first so a failure does not pollute plugins.yml.
         let outcome = try await applyEntry(entry, lock: manifestStore.currentLock, frozen: false)
+        do {
+            try record(outcome, for: entry)
+            if outcome.action != .skipped {
+                try commitPlacements([outcome])
+            }
+        } catch {
+            if outcome.action != .skipped {
+                undoPlacements([outcome])
+            }
+            throw error
+        }
+        let action: AddResult.Action = switch outcome.action {
+        case .installed: .installed
+        case .updated: .updated
+        case .skipped: .skipped
+        }
+        return AddResult(record: outcome.record, action: action)
+    }
 
+    /// Write an added plugin's resolved version to plugins-lock.yml, then its entry to plugins.yml.
+    /// The lock goes first: if it cannot be written, neither file changed.
+    private func record(_ outcome: EntryOutcome, for entry: PluginsManifestEntry) throws {
         // GitHub repo names are case-insensitive — match the existing manifest/lock entry
         // case-insensitively so re-installing with a different casing updates rather than
         // duplicating, matching the drift-comparison convention used in runSync().
-        let target = PluginsManifestEntry.sourceKey(source)
+        let target = entry.sourceKey
 
-        // Persist manifest (update existing entry if present, otherwise append).
-        var manifest = manifestStore.currentManifest
-        if let index = manifest.plugins.firstIndex(where: { $0.sourceKey == target }) {
-            manifest.plugins[index] = entry
-        } else {
-            manifest.plugins.append(entry)
-        }
-        try manifestStore.saveManifest(manifest)
-
-        // Persist lock.
         var updatedLock = manifestStore.currentLock
         if let index = updatedLock.plugins.firstIndex(where: { $0.sourceKey == target }) {
             updatedLock.plugins[index] = outcome.lockEntry
@@ -379,12 +383,15 @@ final class PluginsManager {
             updatedLock.plugins.append(outcome.lockEntry)
         }
         try manifestStore.saveLock(updatedLock)
-        let action: AddResult.Action = switch outcome.action {
-        case .installed: .installed
-        case .updated: .updated
-        case .skipped: .skipped
+
+        // Update the existing entry if present, otherwise append.
+        var manifest = manifestStore.currentManifest
+        if let index = manifest.plugins.firstIndex(where: { $0.sourceKey == target }) {
+            manifest.plugins[index] = entry
+        } else {
+            manifest.plugins.append(entry)
         }
-        return AddResult(record: outcome.record, action: action)
+        try manifestStore.saveManifest(manifest)
     }
 
     /// Remove a plugin by its plugins.yml source ("github:owner/repo"). Resolves to a pluginID
@@ -402,6 +409,7 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(source: String) throws {
+        try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
         try checkManifestDeclared()
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         let target = PluginsManifestEntry.sourceKey(source)
@@ -436,6 +444,7 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(pluginID: String) throws {
+        try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
         try checkManifestDeclared()
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         guard let record = pluginStore.record(forID: pluginID) else {
@@ -492,12 +501,18 @@ final class PluginsManager {
     /// make a sync uninstall everything, an empty stand-in lock would drop the checksum pins, and
     /// a write would replace the user's file. A file that changes on disk while the mutation runs
     /// stops it before its next install, removal or write (`ensureUnchanged()`).
+    /// `readsFiles`: false for work that changes no file the mutation baseline covers (loading,
+    /// turning a plugin on or off), which must still wait for a sync or install in progress.
     private func serializeMutation<T: Sendable>(
+        readsFiles: Bool = true,
         _ work: @MainActor @escaping () async throws -> T
     ) async throws -> T {
         let previous = mutationTail
         let task = Task<T, any Error> { @MainActor [manifestStore] in
             _ = await previous?.value
+            guard readsFiles else {
+                return try await work()
+            }
             try manifestStore.beginMutation()
             defer { manifestStore.endMutation() }
             return try await work()
@@ -578,10 +593,13 @@ final class PluginsManager {
             },
             confirm: { [self] candidate in
                 try await checkBeforeInstall(candidate, lockEntry: existingLock)
-            }
+            },
+            lock: PluginLockContext(store: manifestStore, source: entry.source, previousEntry: existingLock)
         )
 
-        let lockEntry = PluginsLockEntry(
+        // The entry the installer recorded as the intended new state, so undoing it can tell it
+        // from a later edit.
+        let lockEntry = install.lockEntry ?? PluginsLockEntry(
             source: entry.source,
             resolvedVersion: install.record.version,
             pluginID: install.record.id,
@@ -590,28 +608,10 @@ final class PluginsManager {
             zipSHA256: install.zipSHA256,
             resolvedAt: Date()
         )
-        let action: EntryOutcome.Action = existingLock == nil ? .installed : .updated
+        // From what was placed, not from the lock: a lock entry without an installed bundle is a
+        // first install, and an installed bundle without a lock entry is an update.
+        let action: EntryOutcome.Action = install.replacedExisting ? .updated : .installed
         return EntryOutcome(lockEntry: lockEntry, record: install.record, action: action)
-    }
-
-    /// Runs after a plugin is downloaded and validated and before it is placed on disk: the lock's
-    /// checksum first, then the user's approval unless the lock already vouches for this exact zip.
-    /// The dialog can stay open for a long time, so the files are checked again after it.
-    func checkBeforeInstall(_ candidate: InstallCandidate, lockEntry: PluginsLockEntry?) async throws {
-        try Self.verifyLockedZip(version: candidate.version, zipSHA256: candidate.zipSHA256, against: lockEntry)
-        let installedVersion = pluginStore.record(forID: candidate.pluginID).flatMap { $0.isLocal ? nil : $0.version }
-        if PluginInstallConfirmation.isRequired(for: candidate, lockEntry: lockEntry, installedVersion: installedVersion) {
-            let request = PluginInstallConfirmation(
-                candidate: candidate, lockEntry: lockEntry, installedVersion: installedVersion
-            )
-            guard await confirmer.confirm(request) else {
-                logger.info("User declined installing \(candidate.pluginID) \(candidate.version)")
-                throw PluginsManagerError.installDeclined(candidate.pluginID)
-            }
-        }
-        // Every path, with or without a dialog: an edit made while the download was unpacked (or
-        // the dialog was open) stops the install before anything is placed.
-        try manifestStore.ensureUnchanged()
     }
 
     /// Trust on first use: once plugins-lock.yml records a zip SHA-256 for a version, every later
@@ -710,7 +710,7 @@ final class PluginsManager {
             return EntryOutcome(lockEntry: lockEntry, record: record, action: .skipped)
         }
 
-        let record = try await installer.installFromLock(
+        let install = try await installer.installFromLock(
             repository: repository,
             assetURL: assetURL,
             expectedSHA256: expectedSHA,
@@ -719,9 +719,13 @@ final class PluginsManager {
             beforeExtracting: manifestStore.ensureUnchanged,
             confirm: { [self] candidate in
                 try await checkBeforeInstall(candidate, lockEntry: lockEntry)
-            }
+            },
+            lock: PluginLockContext(
+                store: manifestStore, source: entry.source, previousEntry: lockEntry, newEntry: lockEntry
+            )
         )
-        return EntryOutcome(lockEntry: lockEntry, record: record, action: .installed)
+        let action: EntryOutcome.Action = install.replacedExisting ? .updated : .installed
+        return EntryOutcome(lockEntry: lockEntry, record: install.record, action: action)
     }
 
     // MARK: - External edit handling
@@ -747,6 +751,148 @@ final class PluginsManager {
                 level: .warning,
                 duration: 8
             ))
+        }
+    }
+}
+
+// MARK: - Install checks
+
+extension PluginsManager {
+    /// Runs after a plugin is downloaded and validated and before it is placed on disk: the lock's
+    /// checksum first, then the user's approval unless the lock already vouches for this exact zip.
+    /// The dialog can stay open for a long time, so the files are checked again after it.
+    func checkBeforeInstall(_ candidate: InstallCandidate, lockEntry: PluginsLockEntry?) async throws {
+        try Self.verifyLockedZip(version: candidate.version, zipSHA256: candidate.zipSHA256, against: lockEntry)
+        let installedVersion = pluginStore.record(forID: candidate.pluginID).flatMap { $0.isLocal ? nil : $0.version }
+        if PluginInstallConfirmation.isRequired(for: candidate, lockEntry: lockEntry, installedVersion: installedVersion) {
+            let request = PluginInstallConfirmation(
+                candidate: candidate, lockEntry: lockEntry, installedVersion: installedVersion
+            )
+            guard await confirmer.confirm(request) else {
+                logger.info("User declined installing \(candidate.pluginID) \(candidate.version)")
+                throw PluginsManagerError.installDeclined(candidate.pluginID)
+            }
+        }
+        // Every path, with or without a dialog: an edit made while the download was unpacked (or
+        // the dialog was open) stops the install before anything is placed.
+        try manifestStore.ensureUnchanged()
+    }
+}
+
+// MARK: - Loading
+
+extension PluginsManager {
+    /// Load (or reload) a plugin that was just installed or updated, unless it is turned off. Runs
+    /// in the mutation queue, after the install recorded its metadata, so its update is kept when
+    /// it loads and undone when it does not, and never while another sync or install is placing
+    /// files.
+    func activate(_ record: InstalledPluginRecord) async -> PluginActivation {
+        do {
+            return try await serializeMutation(readsFiles: false) { [self] in
+                activateNow(pluginID: record.id)
+            }
+        } catch {
+            return .failed(error)
+        }
+    }
+
+    /// Turn a plugin on or off, in the mutation queue. Turning it on loads it unless it is already
+    /// running, and settles an update that was placed while it was off: when the update does not
+    /// load and is undone, the version put back is loaded instead, since the user asked for the
+    /// plugin to run. The result says how that went; nil when nothing was loaded.
+    func setEnabled(_ enabled: Bool, pluginID: String) async throws -> PluginActivation? {
+        try await serializeMutation(readsFiles: false) { [self] in
+            pluginStore.setEnabled(enabled, for: pluginID)
+            guard enabled, !DylibPluginLoader.shared.isLoaded(pluginID) else {
+                return nil
+            }
+            let activation = activateNow(pluginID: pluginID)
+            if case let .rolledBack(error, previousRunning: false) = activation,
+               case .loaded = activateNow(pluginID: pluginID)
+            {
+                return .rolledBack(error, previousRunning: true)
+            }
+            return activation
+        }
+    }
+
+    private func activateNow(pluginID: String) -> PluginActivation {
+        guard let current = pluginStore.record(forID: pluginID) else {
+            return .failed(PluginsManagerError.unknownPlugin(pluginID))
+        }
+        return DylibPluginLoader.shared.activate(
+            pluginID: current.id, bundleURL: installer.bundleURL(forBundleName: current.bundleName),
+            enabled: current.enabled, into: .shared
+        )
+    }
+}
+
+// MARK: - Drift and undo
+
+extension PluginsManager {
+    /// Drift: registry has non-local plugins that are not declared in plugins.yml → uninstall.
+    /// GitHub repository names are case-insensitive, so normalize for comparison.
+    /// A declined or failed entry may be the replacement for an undeclared plugin (the source was
+    /// edited to point at a new repository): then the old plugins stay, and their lock entries are
+    /// returned to be kept, until a sync goes through, so declining leaves the installation as it
+    /// was.
+    private func uninstallDrift(
+        manifest: PluginsManifest,
+        lock: PluginsLock,
+        result: inout PluginsSyncResult
+    ) throws -> [PluginsLockEntry] {
+        let declaredSources = Set(manifest.plugins.map(\.sourceKey))
+        let postponeRemovals = !result.declined.isEmpty || !result.errors.isEmpty
+        // A plugin this sync installed or updated is never removed here, whatever its record says.
+        let placed = Set(result.installed + result.updated)
+        for record in pluginStore.plugins where !record.isLocal && !placed.contains(record.id) {
+            guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
+                  !declaredSources.contains(PluginsManifestEntry.sourceKey(source))
+            else {
+                continue
+            }
+            if postponeRemovals {
+                result.postponedRemovals.append(record.id)
+                continue
+            }
+            try manifestStore.ensureUnchanged()
+            do {
+                try installer.uninstall(pluginID: record.id)
+                DylibPluginLoader.shared.markForRemoval(pluginID: record.id, from: WidgetRegistry.shared)
+                result.uninstalled.append(record.id)
+            } catch {
+                logger.error("Failed to uninstall drift plugin \(record.id): \(error.localizedDescription)")
+                result.errors.append((source: source, message: error.localizedDescription))
+            }
+        }
+        return postponeRemovals ? lock.plugins.filter { !declaredSources.contains($0.sourceKey) } : []
+    }
+
+    /// The new versions are recorded in the registry and plugins-lock.yml (and plugins.yml for an
+    /// install): mark their updates committed, so loading them keeps them. Until this is on disk,
+    /// a restart undoes them.
+    private func commitPlacements(_ outcomes: [EntryOutcome]) throws {
+        for outcome in outcomes {
+            try PluginUpdateBackups.shared.markMetadataCommitted(
+                installer.bundleURL(forBundleName: outcome.record.bundleName)
+            )
+        }
+    }
+
+    /// Installs and updates whose new version could not be recorded in plugins.yml or
+    /// plugins-lock.yml are undone from what `PluginUpdateBackups` recorded: an update gets its
+    /// previous bundle, registry record and lock entry back, a first install is removed. No plugin
+    /// is left running code the lock does not vouch for, and no recorded checksum is lost.
+    private func undoPlacements(_ outcomes: [EntryOutcome]) {
+        for outcome in outcomes {
+            let bundleURL = installer.bundleURL(forBundleName: outcome.record.bundleName)
+            switch PluginUpdateBackups.shared.rollBack(bundleURL) {
+            case .noBackup,
+                 .restored:
+                break
+            case let .failed(pluginID, error):
+                logger.error("Could not undo the update of \(pluginID): \(error.localizedDescription)")
+            }
         }
     }
 }
