@@ -24,9 +24,15 @@ struct GitHubPluginInstallerUpdateTests {
             .sorted()
     }
 
+    /// Install 1.0.0 and settle it, as if it had loaded.
+    private func installVersion1(_ env: Support.InstallerEnv) async throws {
+        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        PluginUpdateBackups.shared.finishLoaded(bundleURL(in: env))
+    }
+
     /// Install 1.0.0, then update to `version`.
     private func installThenUpdate(_ env: Support.InstallerEnv, to version: String = "2.0.0") async throws {
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
         _ = try await env.install(
             Support.makePluginZip(id: Self.pluginID, folder: "x", version: version), version: version
         )
@@ -42,9 +48,10 @@ struct GitHubPluginInstallerUpdateTests {
         #expect(try installedVersion(at: bundle) == "2.0.0")
         let backup = PluginUpdateBackups.backupURL(for: bundle)
         #expect(try installedVersion(at: backup) == "1.0.0")
-        #expect(try hiddenEntries(in: env) == [backup.lastPathComponent])
+        // The backup is recorded on disk too, so a restart cannot lose it.
+        #expect(try hiddenEntries(in: env) == [backup.lastPathComponent, PendingPluginUpdateFile.name].sorted())
 
-        PluginUpdateBackups.shared.commit(bundle)
+        PluginUpdateBackups.shared.finishLoaded(bundle)
         #expect(try hiddenEntries(in: env).isEmpty)
         #expect(try installedVersion(at: bundle) == "2.0.0")
     }
@@ -54,7 +61,7 @@ struct GitHubPluginInstallerUpdateTests {
         let env = try Support.makeInstallerEnv()
         defer { env.cleanup() }
         let fm = FileManager.default
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
         let old = bundleURL(in: env)
         func write(_ data: Data, _ name: String, mode: Int) throws {
             try data.write(to: old.appendingPathComponent(name))
@@ -107,7 +114,7 @@ struct GitHubPluginInstallerUpdateTests {
     func tooLargeDataFileFailsUpdate() async throws {
         let env = try Support.makeInstallerEnv()
         defer { env.cleanup() }
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
         let big = bundleURL(in: env).appendingPathComponent("config.json")
         try Data(count: GitHubPluginInstaller.maxCarriedFileBytes + 1).write(to: big)
 
@@ -166,7 +173,7 @@ struct GitHubPluginInstallerUpdateTests {
     func invalidUpdateKeepsOldVersion() async throws {
         let env = try Support.makeInstallerEnv()
         defer { env.cleanup() }
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
 
         let badZip = try Support.makeZip(files: [
             "x.statusplugin/manifest.json": Support.manifestData(id: Self.pluginID, version: "2.0.0"),
@@ -184,7 +191,7 @@ struct GitHubPluginInstallerUpdateTests {
     func unparseableKitVersionKeepsOldVersion() async throws {
         let env = try Support.makeInstallerEnv()
         defer { env.cleanup() }
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
         let manifest = try JSONEncoder().encode(DylibPluginManifest(
             id: Self.pluginID, name: "Test Plugin", version: "2.0.0",
             statusBarKitVersion: "1.0.0-beta", swiftVersion: "6.2"
@@ -213,7 +220,7 @@ struct GitHubPluginInstallerUpdateTests {
         // The fixture's plugin.dylib is only a Mach-O header, so dlopen fails.
         let bundle = bundleURL(in: env)
         let error = #expect(throws: PluginUpdateError.self) {
-            try DylibPluginLoader.shared.load(bundleURL: bundle, into: WidgetRegistry.shared)
+            try DylibPluginLoader.shared.loadSettlingUpdate(bundleURL: bundle, into: WidgetRegistry.shared)
         }
         guard case .rolledBack(pluginID: Self.pluginID, reason: _) = error else {
             Issue.record("Unexpected error: \(String(describing: error))")
@@ -265,7 +272,7 @@ struct GitHubPluginInstallerUpdateTests {
     func registryFailureRestoresOldVersion() async throws {
         let env = try Support.makeInstallerEnv()
         defer { env.cleanup() }
-        _ = try await env.install(Support.makePluginZip(id: Self.pluginID, folder: "x"), version: "1.0.0")
+        try await installVersion1(env)
 
         // Turn registry.json into a non-empty directory so saving the new record fails.
         let fm = FileManager.default
@@ -283,8 +290,8 @@ struct GitHubPluginInstallerUpdateTests {
         let bundle = bundleURL(in: env)
         #expect(try installedVersion(at: bundle) == "1.0.0")
         #expect(env.store.record(forID: Self.pluginID)?.version == "1.0.0")
-        #expect(try hiddenEntries(in: env).isEmpty)
-        // Until the record is saved, the restore is still pending.
+        // Until the record is saved, the restore is still pending, on disk as well.
+        #expect(try hiddenEntries(in: env) == [PendingPluginUpdateFile.name])
         #expect(PluginUpdateBackups.shared.hasBackup(for: bundle))
         try fm.removeItem(at: registry)
         guard case .restored = PluginUpdateBackups.shared.rollBack(bundle) else {
@@ -292,6 +299,7 @@ struct GitHubPluginInstallerUpdateTests {
             return
         }
         #expect(!PluginUpdateBackups.shared.hasBackup(for: bundle))
+        #expect(try hiddenEntries(in: env).isEmpty)
     }
 
     @Test("Activating an update that does not load reports the rollback and the version kept")
@@ -347,6 +355,9 @@ struct GitHubPluginInstallerUpdateTests {
             return
         }
         #expect(env.store.record(forID: Self.pluginID)?.version == "1.0.0")
+        // Kept and settled: there is no earlier version to go back to.
+        #expect(try installedVersion(at: bundleURL(in: env)) == "1.0.0")
+        #expect(!PluginUpdateBackups.shared.hasBackup(for: bundleURL(in: env)))
         let message = outcome.failureMessage(name: "Weather", newVersion: "1.0.0", previousVersion: "1.0.0")
         #expect(message?.hasPrefix("Weather v1.0.0 was installed but could not be loaded: ") == true)
     }
@@ -367,7 +378,7 @@ struct GitHubPluginInstallerUpdateTests {
         try Data().write(to: registry.appendingPathComponent("blocker"))
 
         let error = #expect(throws: PluginUpdateError.self) {
-            try DylibPluginLoader.shared.load(bundleURL: bundle, into: WidgetRegistry.shared)
+            try DylibPluginLoader.shared.loadSettlingUpdate(bundleURL: bundle, into: WidgetRegistry.shared)
         }
         guard case .restoreFailed(pluginID: Self.pluginID, reason: _, restoreError: _) = error else {
             Issue.record("Unexpected error: \(String(describing: error))")

@@ -100,6 +100,20 @@ struct PluginsLockEntry: Codable, Equatable {
     var sourceKey: String {
         PluginsManifestEntry.sourceKey(source)
     }
+
+    /// Whether two entries (or their absence) record the same resolution: everything but when.
+    static func sameResolution(_ lhs: Self?, _ rhs: Self?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            true
+        case let (lhs?, rhs?):
+            lhs.sourceKey == rhs.sourceKey && lhs.resolvedVersion == rhs.resolvedVersion
+                && lhs.pluginID == rhs.pluginID && lhs.bundleName == rhs.bundleName
+                && lhs.assetURL == rhs.assetURL && lhs.zipSHA256?.lowercased() == rhs.zipSHA256?.lowercased()
+        default:
+            false
+        }
+    }
 }
 
 // MARK: - PluginsManifestStore
@@ -367,6 +381,46 @@ final class PluginsManifestStore {
         manifestDeclared = true
         lastKnownManifestRevision = revision
         mutationBaseline?.manifest = revision
+    }
+
+    /// Put plugins-lock.yml's entry for `source` back to `previous` (removing it when nil) when an
+    /// install is undone, reading the file from disk now and leaving its other entries as they
+    /// are. Only an entry that is still one the install wrote (`written`), or already `previous`,
+    /// is touched: an entry someone else changed meanwhile is the user's, so it is kept and this
+    /// returns false. Entries are compared without their `resolvedAt`.
+    func restoreLockEntry(
+        source: String,
+        to previous: PluginsLockEntry?,
+        ifCurrentIsOneOf written: [PluginsLockEntry?]
+    ) throws -> Bool {
+        try ensureReadable()
+        let (onDisk, _) = try loadLockFromDisk()
+        var lock = onDisk
+        let key = PluginsManifestEntry.sourceKey(source)
+        let index = lock.plugins.firstIndex { $0.sourceKey == key }
+        let current = index.map { lock.plugins[$0] }
+        if PluginsLockEntry.sameResolution(current, previous) {
+            return true
+        }
+        guard written.contains(where: { PluginsLockEntry.sameResolution(current, $0) }) else {
+            return false
+        }
+        switch (index, previous) {
+        case let (index?, previous?):
+            lock.plugins[index] = previous
+        case let (index?, nil):
+            lock.plugins.remove(at: index)
+        case let (nil, previous?):
+            lock.plugins.append(previous)
+        case (nil, nil):
+            return true
+        }
+        // Not `saveLock`: the entry was compared with the file as it is now, so an edit to the
+        // other file since the mutation began must not stop the undo.
+        let revision = try write(YAMLEncoder().encode(lock), to: lockURL)
+        currentLock = lock
+        mutationBaseline?.lock = revision
+        return true
     }
 
     /// Persist a lock file and update `currentLock` on success.

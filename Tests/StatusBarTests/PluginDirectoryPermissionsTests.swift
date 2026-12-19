@@ -113,8 +113,12 @@ struct PluginDirectoryPermissionsTests {
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
         let store = PluginStore(registryURL: temp.url.appendingPathComponent("registry.json"))
 
+        let lockStore = PluginsManifestStore(
+            manifestURL: temp.url.appendingPathComponent("plugins.yml"),
+            lockURL: temp.url.appendingPathComponent("plugins-lock.yml")
+        )
         let loader = DylibPluginLoader.shared
-        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: link, store: store)
+        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: link, store: store, lockStore: lockStore)
         // The bundle was never tried (its dlopen would have failed and been reported).
         #expect(loader.loadResults.isEmpty)
         #expect(store.plugins.isEmpty)
@@ -123,7 +127,7 @@ struct PluginDirectoryPermissionsTests {
         let safe = temp.url.appendingPathComponent("own-plugins")
         try FileManager.default.createDirectory(at: safe, withIntermediateDirectories: false)
         try PluginArchiveTestSupport.writeInstalledBundle(id: "com.test.planted", named: "planted", in: safe)
-        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: safe, store: store)
+        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: safe, store: store, lockStore: lockStore)
         #expect(loader.loadResults.map(\.manifest.id) == ["com.test.planted"])
     }
 
@@ -160,7 +164,9 @@ struct PluginDirectoryPermissionsTests {
         let store = PluginStore(registryURL: temp.url.appendingPathComponent("registry.json"))
 
         let loader = DylibPluginLoader.shared
-        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store)
+        loader.loadAll(
+            into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store, lockStore: tempLockStore(plugins)
+        )
 
         #expect(try permissions(of: plugins) == 0o755)
         #expect(loader.loadResults.isEmpty)
@@ -171,7 +177,9 @@ struct PluginDirectoryPermissionsTests {
         #expect(throws: PluginDirectoryError.self) {
             try loader.load(bundleURL: bundle, into: WidgetRegistry.shared)
         }
-        loader.loadAll(into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store)
+        loader.loadAll(
+            into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store, lockStore: tempLockStore(plugins)
+        )
         #expect(loader.loadResults.isEmpty)
         let installer = GitHubPluginInstaller(pluginsDirectory: plugins, store: store)
         await #expect(throws: PluginDirectoryError.self) {
@@ -211,7 +219,9 @@ struct PluginDirectoryPermissionsTests {
         try setPermissions(entry.isEmpty ? 0o775 : 0o664, of: target)
         let store = PluginStore(registryURL: temp.url.appendingPathComponent("registry.json"))
 
-        DylibPluginLoader.shared.loadAll(into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store)
+        DylibPluginLoader.shared.loadAll(
+            into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store, lockStore: tempLockStore(plugins)
+        )
 
         let result = try #require(DylibPluginLoader.shared.loadResults.first)
         guard case let .unsafeOwnership(path) = result.error else {
@@ -279,7 +289,9 @@ struct PluginDirectoryPermissionsTests {
         let managed = PluginTestSupport.makeRecord(id: "com.test.qa", bundleName: "com.test.qa", enabled: false)
         try store.add(managed)
 
-        DylibPluginLoader.shared.loadAll(into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store)
+        DylibPluginLoader.shared.loadAll(
+            into: WidgetRegistry.shared, pluginsDirectory: plugins, store: store, lockStore: tempLockStore(plugins)
+        )
 
         let result = try #require(DylibPluginLoader.shared.loadResults.first)
         guard case .duplicateBundle(id: "com.test.qa", bundle: "quickactions", recordedBundle: "com.test.qa") = result.error
@@ -290,5 +302,13 @@ struct PluginDirectoryPermissionsTests {
         #expect(store.plugins.map(\.id) == ["com.test.qa"])
         #expect(store.record(forID: "com.test.qa")?.bundleName == managed.bundleName)
         #expect(store.record(forID: "com.test.qa")?.isLocal == false)
+    }
+
+    /// A lock store next to `plugins`, never the user's.
+    private func tempLockStore(_ plugins: URL) -> PluginsManifestStore {
+        let dir = plugins.deletingLastPathComponent()
+        return PluginsManifestStore(
+            manifestURL: dir.appendingPathComponent("plugins.yml"), lockURL: dir.appendingPathComponent("plugins-lock.yml")
+        )
     }
 }

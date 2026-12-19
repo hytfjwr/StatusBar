@@ -67,7 +67,7 @@ enum PluginArchiveTestSupport {
         func install(_ zip: Data, repo: String = "repo", version: String = "1.0.0") async throws -> InstalledPluginRecord {
             try await installer.installFromZipData(
                 zipData: zip, assetName: "x.statusplugin.zip", owner: "owner", repo: repo, resolvedVersion: version
-            )
+            ).record
         }
     }
 
