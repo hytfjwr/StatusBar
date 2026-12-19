@@ -98,6 +98,44 @@ struct PluginLoadResult {
     }
 }
 
+// MARK: - PluginActivation
+
+/// What loading a just-installed or updated plugin ended with.
+enum PluginActivation {
+    /// The new version is running.
+    case loaded(DylibPluginManifest)
+    /// The update did not load and the version before it was put back on disk. The error is a
+    /// `PluginUpdateError`. `previousRunning`: the previous version is running again (it was
+    /// running before, and loading it again worked); otherwise it is installed but not loaded.
+    case rolledBack(any Error, previousRunning: Bool)
+    /// Nothing new is running: a first install that did not load, or an update whose previous
+    /// version could not be put back (`PluginUpdateError.restoreFailed`).
+    case failed(any Error)
+    /// The plugin is turned off in Preferences, so it was installed but not loaded.
+    case disabled
+
+    /// What to tell the user when the new version of `name` did not end up running; nil when it
+    /// did, or when the plugin is turned off. `previousVersion` is the version the registry holds
+    /// after an update was undone.
+    func failureMessage(name: String, newVersion: String, previousVersion: String?) -> String? {
+        switch self {
+        case .disabled,
+             .loaded:
+            return nil
+        case let .rolledBack(error, previousRunning):
+            guard let previousVersion else {
+                return error.localizedDescription
+            }
+            let state = previousRunning ? "is running again" : "is installed but not running"
+            return "\(error.localizedDescription) \(name) v\(previousVersion) \(state)."
+        case let .failed(error as PluginUpdateError):
+            return error.localizedDescription
+        case let .failed(error):
+            return "\(name) v\(newVersion) was installed but could not be loaded: \(error.localizedDescription)"
+        }
+    }
+}
+
 // MARK: - DylibPluginLoader
 
 @MainActor
@@ -137,6 +175,7 @@ final class DylibPluginLoader {
         guard fm.fileExists(atPath: dir.path) else {
             return
         }
+        PluginUpdateBackups.removeLeftovers(in: dir)
 
         let store = PluginStore.shared
         do {
@@ -270,9 +309,35 @@ final class DylibPluginLoader {
     // MARK: - Load Single
 
     /// Load a single plugin bundle and register its widgets.
-    /// Returns the manifest on success.
+    /// Returns the manifest on success. When the bundle was just updated, a failure puts the
+    /// previous version back on disk (it is not loaded here) and throws `PluginUpdateError`; a
+    /// success drops the previous version.
     @discardableResult
     func load(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+        let manifest: DylibPluginManifest
+        do {
+            manifest = try loadBundleContents(bundleURL: bundleURL, into: registry)
+        } catch let PluginLoadError.duplicatePluginID(id) {
+            // Another copy of this plugin is running: that says nothing about the update.
+            throw PluginLoadError.duplicatePluginID(id)
+        } catch {
+            switch PluginUpdateBackups.shared.rollBack(bundleURL) {
+            case .noBackup:
+                throw error
+            case let .restored(pluginID):
+                throw PluginUpdateError.rolledBack(pluginID: pluginID, reason: error.localizedDescription)
+            case let .failed(pluginID, restoreError):
+                throw PluginUpdateError.restoreFailed(
+                    pluginID: pluginID, reason: error.localizedDescription,
+                    restoreError: restoreError.localizedDescription
+                )
+            }
+        }
+        PluginUpdateBackups.shared.commit(bundleURL)
+        return manifest
+    }
+
+    private func loadBundleContents(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
         try PluginBundleChecks.requireBundleFolder(bundleURL)
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
         let manifest = try readManifest(at: manifestURL, followLinks: false)
@@ -437,9 +502,64 @@ final class DylibPluginLoader {
 
         // Tear down old plugin and dylib, then load the new version
         teardown(pluginID: pluginID)
-        let manifest = try load(bundleURL: bundleURL, into: registry)
-        logger.info("Hot-reloaded plugin: \(manifest.name) v\(manifest.version)")
-        return manifest
+        do {
+            let manifest = try load(bundleURL: bundleURL, into: registry)
+            logger.info("Hot-reloaded plugin: \(manifest.name) v\(manifest.version)")
+            return manifest
+        } catch let PluginUpdateError.rolledBack(id, reason) {
+            // load() put the previous version back at the same path; load it so its widgets
+            // come back instead of waiting for a restart. `isLoaded` tells the caller whether
+            // that worked.
+            do {
+                try load(bundleURL: bundleURL, into: registry)
+                logger.warning("Kept the previous version of \(pluginID) after the update failed to load")
+            } catch {
+                logger.error("The previous version of \(pluginID) is back but did not load: \(error.localizedDescription)")
+            }
+            throw PluginUpdateError.rolledBack(pluginID: id, reason: reason)
+        }
+    }
+
+    /// Load a plugin that was just installed or updated, and start its widgets. A plugin that is
+    /// already running (an older version) is reloaded instead: loading it a second time would
+    /// fail as a duplicate. Every install path goes through here so they report the same result.
+    /// A plugin turned off in Preferences (`enabled` false) is not loaded: its code does not run
+    /// until the user turns it on.
+    func activate(pluginID: String, bundleURL: URL, enabled: Bool, into registry: WidgetRegistry) -> PluginActivation {
+        guard enabled else {
+            return .disabled
+        }
+        do {
+            let manifest = if isLoaded(pluginID) {
+                try reload(pluginID: pluginID, bundleURL: bundleURL, into: registry)
+            } else {
+                try load(bundleURL: bundleURL, into: registry)
+            }
+            startWidgets(of: pluginID, in: registry)
+            return .loaded(manifest)
+        } catch let error as PluginUpdateError {
+            guard case .rolledBack = error else {
+                return .failed(error)
+            }
+            // reload() loads the restored version when the old one was running.
+            let previousRunning = isLoaded(pluginID)
+            if previousRunning {
+                startWidgets(of: pluginID, in: registry)
+            }
+            return .rolledBack(error, previousRunning: previousRunning)
+        } catch {
+            return .failed(error)
+        }
+    }
+
+    private func startWidgets(of pluginID: String, in registry: WidgetRegistry) {
+        registry.finalizeRegistration()
+        let ids = Set(widgetIDs(for: pluginID))
+        for widget in registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
+            where ids.contains(widget.id)
+        {
+            widget.start()
+        }
     }
 
     /// Release plugin instance and close dylib handle.
@@ -645,7 +765,7 @@ enum PluginBundleChecks {
         return found.sorted()
     }
 
-    private static let machOMagics: Set<[UInt8]> = [
+    static let machOMagics: Set<[UInt8]> = [
         [0xFE, 0xED, 0xFA, 0xCE], [0xCE, 0xFA, 0xED, 0xFE], // 32-bit
         [0xFE, 0xED, 0xFA, 0xCF], [0xCF, 0xFA, 0xED, 0xFE], // 64-bit
         [0xCA, 0xFE, 0xBA, 0xBE], [0xBE, 0xBA, 0xFE, 0xCA], // universal
