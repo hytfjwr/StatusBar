@@ -86,6 +86,21 @@ final class PluginsManager {
     func bootstrap() {
         manifestStore.load()
         do {
+            try manifestStore.ensureReadable()
+        } catch {
+            // Deferred to the next main-actor turn: bootstrap runs before the bar window that
+            // anchors the toast tray exists, and a toast posted now would never appear.
+            Task { @MainActor in
+                ToastManager.shared.post(ToastRequest(
+                    title: "Plugin changes paused",
+                    message: "The file was left unchanged. " + error.localizedDescription,
+                    icon: "exclamationmark.triangle",
+                    level: .error,
+                    duration: 12
+                ))
+            }
+        }
+        do {
             if try migrateIfNeeded() {
                 ToastManager.shared.post(ToastRequest(
                     title: "plugins.yml created",
@@ -112,8 +127,10 @@ final class PluginsManager {
 
     /// On first run with an existing `registry.json` and no `plugins.yml`, generate
     /// `plugins.yml` and `plugins-lock.yml` from the GitHub-installed plugins in the registry.
-    /// Local (`isLocal == true`) plugins are intentionally excluded.
-    /// - Returns: True when a new manifest+lock pair was written.
+    /// Local (`isLocal == true`) plugins are intentionally excluded. An existing plugins-lock.yml
+    /// is never replaced: its entries (and their checksum pins) are kept, and only plugins it does
+    /// not list yet are added. Nothing is written while it cannot be read.
+    /// - Returns: True when a new manifest (and lock) was written.
     @discardableResult
     func migrateIfNeeded() throws -> Bool {
         if manifestStore.manifestExists {
@@ -132,17 +149,21 @@ final class PluginsManager {
         guard !githubPlugins.isEmpty else {
             return false
         }
+        try manifestStore.ensureReadable()
 
         var manifestEntries: [PluginsManifestEntry] = []
-        var lockEntries: [PluginsLockEntry] = []
+        var lock = manifestStore.currentLock
         for record in githubPlugins {
             guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL) else {
                 continue
             }
             let normalizedVersion = GitHubPluginInstaller.normalizeVersion(record.version)
             manifestEntries.append(PluginsManifestEntry(source: source, version: normalizedVersion))
+            guard lock.entry(forSource: source) == nil else {
+                continue
+            }
             // assetURL/zipSHA256 are unknown at migration time — the next non-frozen sync fills them in.
-            lockEntries.append(PluginsLockEntry(
+            lock.plugins.append(PluginsLockEntry(
                 source: source,
                 resolvedVersion: normalizedVersion,
                 pluginID: record.id,
@@ -153,8 +174,10 @@ final class PluginsManager {
             ))
         }
 
+        if lock != manifestStore.currentLock || !manifestStore.lockExists {
+            try manifestStore.saveLock(lock)
+        }
         try manifestStore.saveManifest(PluginsManifest(plugins: manifestEntries))
-        try manifestStore.saveLock(PluginsLock(plugins: lockEntries))
         logger.info("Migrated \(githubPlugins.count) plugin(s) to plugins.yml + plugins-lock.yml")
         return true
     }
@@ -191,6 +214,7 @@ final class PluginsManager {
     private func runSync(frozen: Bool) async throws -> PluginsSyncResult {
         let manifest = manifestStore.currentManifest
         let lock = manifestStore.currentLock
+        try checkManifestDeclared()
         try Self.checkSources(manifest: manifest, lock: lock)
 
         var result = PluginsSyncResult()
@@ -209,6 +233,11 @@ final class PluginsManager {
                     result.updated.append(outcome.lockEntry.pluginID)
                 }
             } catch {
+                // The user edited plugins.yml or plugins-lock.yml meanwhile: stop before anything
+                // else changes, and leave the lock as they wrote it.
+                if case PluginsManifestError.changedDuringOperation = error {
+                    throw error
+                }
                 logger.error("Sync failed for \(entry.source): \(error.localizedDescription)")
                 result.errors.append((source: entry.source, message: error.localizedDescription))
                 // Preserve the previous lock entry if any, so partial failures don't lose state
@@ -230,6 +259,7 @@ final class PluginsManager {
             else {
                 continue
             }
+            try manifestStore.ensureUnchanged()
             do {
                 try installer.uninstall(pluginID: record.id)
                 DylibPluginLoader.shared.markForRemoval(pluginID: record.id, from: WidgetRegistry.shared)
@@ -267,6 +297,7 @@ final class PluginsManager {
     }
 
     private func unsafeAdd(source: String, version: String) async throws -> AddResult {
+        try checkManifestDeclared()
         let entry = PluginsManifestEntry(source: source, version: version)
         guard entry.parseGitHubSource() != nil else {
             throw PluginsManifestError.invalidSource(source)
@@ -321,6 +352,7 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(source: String) throws {
+        try checkManifestDeclared()
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         let target = PluginsManifestEntry.sourceKey(source)
         if let record = pluginStore.plugins.first(where: {
@@ -354,6 +386,7 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(pluginID: String) throws {
+        try checkManifestDeclared()
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         guard let record = pluginStore.record(forID: pluginID) else {
             throw PluginsManagerError.unknownPlugin(pluginID)
@@ -366,6 +399,7 @@ final class PluginsManager {
         }
 
         // Delete bundle + registry record first (this can throw).
+        try manifestStore.ensureUnchanged()
         try installer.uninstall(pluginID: pluginID)
         // Only then tear down the live widgets and update the manifest/lock files.
         DylibPluginLoader.shared.markForRemoval(pluginID: pluginID, from: WidgetRegistry.shared)
@@ -383,19 +417,39 @@ final class PluginsManager {
         try manifestStore.saveLock(lock)
     }
 
+    /// plugins.yml decides what a sync removes. A missing or blank file (deleted by a dotfiles
+    /// tool, truncated by an editor) is not "no plugins" while plugins are installed from it or
+    /// pinned in plugins-lock.yml: a sync would uninstall them all, and an install or removal
+    /// would write a plugins.yml that leaves them out. Removing every plugin takes an explicit
+    /// `plugins: []`.
+    private func checkManifestDeclared() throws {
+        guard !manifestStore.manifestDeclared,
+              pluginStore.plugins.contains(where: { !$0.isLocal }) || !manifestStore.currentLock.plugins.isEmpty
+        else {
+            return
+        }
+        throw PluginsManagerError.manifestNotDeclared
+    }
+
     // MARK: - Mutation serialization
 
     /// Run `work` after any prior add/remove/sync finishes. Prevents races where one mutator
     /// yields on a GitHub download while a sibling mutator writes the manifest/lock from a stale
     /// snapshot. The await chain is placed *inside* the new task body — not in the caller — so
     /// two callers queued behind the same predecessor still serialize against each other when
-    /// the predecessor completes.
+    /// the predecessor completes. Every mutation starts by reading plugins.yml and plugins-lock.yml
+    /// from disk again and is refused while either is unreadable: an empty stand-in manifest would
+    /// make a sync uninstall everything, an empty stand-in lock would drop the checksum pins, and
+    /// a write would replace the user's file. A file that changes on disk while the mutation runs
+    /// stops it before its next install, removal or write (`ensureUnchanged()`).
     private func serializeMutation<T: Sendable>(
         _ work: @MainActor @escaping () async throws -> T
     ) async throws -> T {
         let previous = mutationTail
-        let task = Task<T, any Error> { @MainActor in
+        let task = Task<T, any Error> { @MainActor [manifestStore] in
             _ = await previous?.value
+            try manifestStore.beginMutation()
+            defer { manifestStore.endMutation() }
             return try await work()
         }
         // The tail erases the result type and ignores errors so a failed predecessor
@@ -464,9 +518,12 @@ final class PluginsManager {
         }
 
         let installVersion: String? = entry.isLatest ? nil : entry.version
-        let install = try await installer.install(from: repository, version: installVersion) { version, zipSHA256 in
-            try Self.verifyLockedZip(version: version, zipSHA256: zipSHA256, against: existingLock)
-        }
+        let install = try await installer
+            .install(from: repository, version: installVersion) { [manifestStore] version, zipSHA256 in
+                // The download is the long wait: an edit made meanwhile stops the install here.
+                try manifestStore.ensureUnchanged()
+                try Self.verifyLockedZip(version: version, zipSHA256: zipSHA256, against: existingLock)
+            }
 
         let lockEntry = PluginsLockEntry(
             source: entry.source,
@@ -581,7 +638,8 @@ final class PluginsManager {
             repository: repository,
             assetURL: assetURL,
             expectedSHA256: expectedSHA,
-            resolvedVersion: lockEntry.resolvedVersion
+            resolvedVersion: lockEntry.resolvedVersion,
+            beforeExtracting: manifestStore.ensureUnchanged
         )
         return EntryOutcome(lockEntry: lockEntry, record: record, action: .installed)
     }
@@ -623,6 +681,7 @@ enum PluginsManagerError: Error, LocalizedError {
     case frozenIncompleteLockEntry(String)
     case lockedZipChanged(version: String, expected: String, actual: String)
     case duplicateSource(String, file: String)
+    case manifestNotDeclared
 
     var errorDescription: String? {
         switch self {
@@ -641,6 +700,10 @@ enum PluginsManagerError: Error, LocalizedError {
                 + " (expected \(expected), got \(actual)). The release asset may have been replaced,"
                 + " so the plugin was not installed. If you trust the new file, remove the plugin's entry"
                 + " from plugins-lock.yml and sync again."
+        case .manifestNotDeclared:
+            "plugins.yml is missing or empty, but plugins are installed from it or recorded in plugins-lock.yml,"
+                + " so nothing was synced, installed or removed. Restore plugins.yml, or write `plugins: []` in it"
+                + " to remove every plugin it installed."
         case let .duplicateSource(source, file):
             "\(file) lists \(source) more than once (names are compared without case). Keep one entry and sync again."
         }
