@@ -38,6 +38,19 @@ make run-dev   # Debug build
 make run-app   # Release build
 ```
 
+### Code signing and Gatekeeper
+
+Releases since v0.20.4 are signed with a self-signed certificate named "StatusBar Self-Signed". They are **not notarized** by Apple: there is no Developer ID. The Homebrew cask removes the quarantine attribute after install (`xattr -cr` on `StatusBar.app`), which is why Gatekeeper does not block the app. Installing through the cask therefore means trusting the GitHub release and the [hytfjwr/tap](https://github.com/hytfjwr/homebrew-tap) cask, without Apple's notarization check.
+
+Because every release is signed with the same certificate, macOS keeps the privacy permissions you granted (Apple Events, Bluetooth, Calendars, Microphone) across updates. A name can be copied by anyone, so to check that an app really carries this certificate, compare its SHA-1 fingerprint:
+
+```bash
+cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/StatusBar.app && shasum -a 1 codesign0
+# 25f2829e44f7257e5a556082dfd719830ab22d50  codesign0
+```
+
+Builds from source are signed ad hoc unless you pass `SIGN_IDENTITY`.
+
 ## Built-in Widgets
 
 | Widget | Description | Update |
@@ -68,12 +81,14 @@ StatusBar supports third-party plugins distributed as `.statusplugin.zip` archiv
 
 Plugin state lives in two YAML files alongside `config.yml`:
 
-- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. Safe to commit alongside your dotfiles.
+- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. It holds no secrets, so it can live in your dotfiles, but it decides which code StatusBar downloads and runs: review changes to it as you would a script, and prefer exact versions over `latest` for repositories you do not control.
 - **`~/.config/statusbar/plugins-lock.yml`** — resolved snapshot. Auto-generated and updated by sync; records the exact tag, asset URL, and zip SHA-256 needed to reinstall the same versions on another machine.
 
 GUI install/uninstall, manual edits, `sbar plugins install/uninstall`, and `sbar plugins sync` all update the same files. A "Sync Plugins" button in Preferences (and `sbar plugins sync`) reconciles the manifest with what's installed: missing plugins are downloaded, declared updates applied, and plugins removed from `plugins.yml` are auto-uninstalled.
 
-Run `sbar plugins sync --frozen` to install strictly from the lockfile without contacting GitHub — useful for CI or restoring a known-good environment.
+Run `sbar plugins sync --frozen` to install the versions recorded in the lockfile instead of resolving them — useful for restoring a known-good environment. It does not look up releases or `latest` through the GitHub API and ignores the versions in `plugins.yml`. For each entry, if StatusBar's list of installed plugins already has the locked version, the plugin is left alone: nothing is re-downloaded or re-checked, even if its files are no longer on disk. Otherwise the plugin is downloaded from the asset URL recorded in the lockfile (still a GitHub download) and refused if its zip SHA-256 differs from the recorded one. An entry with no complete lockfile record fails. As in a regular sync, plugins installed from GitHub that are not in `plugins.yml` are uninstalled; local plugins (bundles placed in the plugins folder directly, such as a plugin's `make dev` build) are never removed by sync.
+
+`--frozen` is not a guarantee that nothing unpinned is installed: if another sync (from Preferences, or `sbar plugins sync` without `--frozen`) is already running, the frozen request joins it and gets its result, so that sync may resolve and download unpinned versions while the notification still says "Plugin sync (frozen)". Like a regular sync, the command returns at once and reports the result as a notification.
 
 From the CLI:
 
@@ -85,6 +100,21 @@ sbar plugins uninstall hytfjwr/statusbar-plugin-spotify
 ```
 
 Install resolves `--version` against GitHub releases (omit it to pick `latest`, or to preserve a pin already in `plugins.yml`), downloads the `.statusplugin.zip` asset, updates the manifest + lockfile, and hot-loads the dylib so the widget appears without restart. Uninstall reverses all of that.
+
+### Plugin trust
+
+A plugin is a dynamic library loaded into StatusBar. It runs with your user account's access and with the privacy permissions you granted StatusBar. Install only plugins whose author you trust.
+
+What StatusBar checks today (v0.20.4):
+
+- Plugin zips are downloaded over HTTPS from GitHub releases.
+- `plugins-lock.yml` records the SHA-256 of each downloaded zip. Only `sbar plugins sync --frozen` compares a download with it; a regular sync, `sbar plugins install` and the Preferences UI install whatever the release currently serves and record its hash.
+- Plugins are not signature-checked, and installing or updating one does not ask for confirmation. A `sha256` in a plugin's own `manifest.json` only detects a damaged dylib: it ships in the same archive, so it says nothing about who made it.
+
+Planned, not yet released:
+
+- Official plugins (the ones listed below) verified by code signature.
+- Third-party plugins pinned by the zip SHA-256 recorded on first install, so a replaced release asset is refused, and a confirmation before each install or update.
 
 ### Official Plugins
 
@@ -290,6 +320,8 @@ By default the widget displays the first line of the script's stdout as its labe
 Any stdout starting with `{` is parsed this way; all fields are optional and override the corresponding `customWidgets` entry values for that update. This lets a script change its icon, label, or color dynamically (e.g. turn red when a check fails).
 
 Custom widgets are hot-reloaded along with the rest of `config.yml` — add, edit, or remove an entry and save the file to see the change immediately.
+
+> **Treat `config.yml` like a script.** `script` and `clickScript` run arbitrary shell commands as your user, with the privacy permissions granted to StatusBar, and edits take effect as soon as the file is saved. Do not use a `config.yml` (or a dotfiles repository providing one) from a source you would not run a shell script from, and keep it writable only by you.
 
 ## CLI (`sbar`)
 
@@ -503,6 +535,10 @@ The `sbar set --global` command uses dot-separated key paths matching the YAML c
 | Notifications | `notifications.batteryLow`, `notifications.batteryThreshold`, `notifications.cpuHigh`, `notifications.cpuThreshold`, `notifications.memoryHigh`, `notifications.memoryThreshold`, `notifications.bluetoothBatteryLow`, `notifications.bluetoothBatteryThreshold` |
 
 </details>
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 
