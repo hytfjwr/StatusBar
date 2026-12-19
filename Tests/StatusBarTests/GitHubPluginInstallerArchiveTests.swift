@@ -8,32 +8,8 @@ struct GitHubPluginInstallerArchiveTests {
 
     // MARK: - Helpers
 
-    /// Build a zip from files laid out under a temp directory. `files` maps relative paths to
-    /// contents; `links` maps relative paths to symlink targets. Symlinks are stored as links.
     private func makeZip(files: [String: String], links: [String: String] = [:]) throws -> Data {
-        let temp = PluginTestSupport.makeTempDir()
-        defer { temp.cleanup() }
-        let fm = FileManager.default
-        let source = temp.url.appendingPathComponent("src")
-        for (path, contents) in files {
-            let url = source.appendingPathComponent(path)
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(contents.utf8).write(to: url)
-        }
-        for (path, target) in links {
-            let url = source.appendingPathComponent(path)
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target)
-        }
-        let zipURL = temp.url.appendingPathComponent("out.zip")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        process.currentDirectoryURL = source
-        process.arguments = ["-q", "-r", "-y", zipURL.path, "."]
-        try process.run()
-        process.waitUntilExit()
-        #expect(process.terminationStatus == 0)
-        return try Data(contentsOf: zipURL)
+        try PluginArchiveTestSupport.makeZip(files: files.mapValues { Data($0.utf8) }, links: links)
     }
 
     private func extract(_ zip: Data) async throws -> URL {

@@ -25,6 +25,11 @@ enum GitHubPluginError: Error, LocalizedError {
     case archiveTooLarge(String)
     case invalidReleaseTag(String)
     case releaseMismatch(expected: String, found: String)
+    case bundleNameTaken(name: String, owner: String?)
+    /// `installedFrom` describes where the installed plugin with this id came from.
+    case pluginIDTaken(id: String, source: String, installedFrom: String)
+    /// The repository's installed plugin has id `from`, and the release has id `to`.
+    case pluginIDChanged(source: String, from: String, to: String)
 
     var errorDescription: String? {
         switch self {
@@ -61,6 +66,16 @@ enum GitHubPluginError: Error, LocalizedError {
         case let .releaseMismatch(expected, found):
             "GitHub answered for \(found) instead of \(expected), so nothing was installed. "
                 + "If the repository was renamed or moved, install it from its new address."
+        case let .bundleNameTaken(name, owner?):
+            "Cannot install: plugins/\(name).statusplugin already belongs to plugin \(owner)"
+        case let .bundleNameTaken(name, nil):
+            "Cannot install: plugins/\(name).statusplugin already exists and is not a readable plugin"
+        case let .pluginIDTaken(id, source, installedFrom):
+            "Cannot install \(id) from \(source): a plugin with this id is already installed from "
+                + "\(installedFrom). Uninstall it first if you want to replace it."
+        case let .pluginIDChanged(source, from, to):
+            "This release of \(source) changes the plugin's id from \(from) to \(to); "
+                + "uninstall the plugin and install it again."
         }
     }
 
@@ -106,16 +121,28 @@ struct PluginInstallLimits {
 final class GitHubPluginInstaller {
     static let shared = GitHubPluginInstaller()
 
+    private let pluginsDirectory: URL
+    private let store: PluginStore
     private let client: any PluginHTTPClient
     let limits: PluginInstallLimits
 
     private init() {
+        pluginsDirectory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/statusbar/plugins")
+        store = .shared
         client = URLSessionPluginHTTPClient()
         limits = .standard
     }
 
-    /// Testable initializer with a stand-in for the network and other limits.
-    init(client: any PluginHTTPClient, limits: PluginInstallLimits = .standard) {
+    /// Testable initializer with a custom plugins directory, plugin store, network stand-in and limits.
+    init(
+        pluginsDirectory: URL,
+        store: PluginStore,
+        client: any PluginHTTPClient = URLSessionPluginHTTPClient(),
+        limits: PluginInstallLimits = .standard
+    ) {
+        self.pluginsDirectory = pluginsDirectory
+        self.store = store
         self.client = client
         self.limits = limits
     }
@@ -136,11 +163,6 @@ final class GitHubPluginInstaller {
             return false
         }
         return allowedDownloadHosts.contains(host)
-    }
-
-    private var pluginsDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/statusbar/plugins")
     }
 
     // MARK: - Install
@@ -208,7 +230,7 @@ final class GitHubPluginInstaller {
     }
 
     /// Shared install pipeline: extract, validate, place on disk, register in the store.
-    private func installFromZipData(
+    func installFromZipData(
         zipData: Data,
         assetName: String,
         owner: String,
@@ -219,7 +241,9 @@ final class GitHubPluginInstaller {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let manifest = try validateBundle(pluginBundle)
-        let destURL = try placeBundle(pluginBundle, in: pluginsDirectory)
+        try checkOwnership(of: manifest.id, owner: owner, repo: repo)
+        let bundleName = try bundleName(for: manifest)
+        let destURL = try placeBundle(pluginBundle, named: bundleName)
         let record = try registerRecord(
             manifest: manifest, destURL: destURL,
             owner: owner, repo: repo, releaseVersion: resolvedVersion
@@ -330,6 +354,7 @@ final class GitHubPluginInstaller {
             logger.error("Failed to decode manifest in \(pluginBundle.lastPathComponent): \(error.localizedDescription)")
             throw error
         }
+        try DylibPluginLoader.shared.validateManifestFields(manifest)
 
         do {
             try PluginBundleChecks.checkCompatibility(of: manifest)
@@ -342,11 +367,53 @@ final class GitHubPluginInstaller {
         return manifest
     }
 
+    /// A bundle name must be a plain file name that is not hidden. Manifest ids already pass the
+    /// loader's field check; this also rules out a leading dot or dash.
+    private static let bundleNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+
+    /// Folder name (without `.statusplugin`) to install a plugin under. New installs use the
+    /// manifest id, so two plugins can no longer share a folder just because their archives used
+    /// the same folder name. A plugin that is already installed keeps the folder its record
+    /// names: installs made before this rule used the archive's folder name, and the loader finds
+    /// bundles by scanning the directory, so they keep loading and updates replace them in place.
+    /// Throws when the folder already holds, or is recorded for, a different plugin id.
+    func bundleName(for manifest: DylibPluginManifest) throws -> String {
+        let name: String
+        if let existing = store.record(forID: manifest.id),
+           !existing.bundleName.isEmpty, !existing.bundleName.contains("/"),
+           ![".", ".."].contains(existing.bundleName)
+        {
+            name = existing.bundleName
+        } else {
+            guard manifest.id.wholeMatch(of: Self.bundleNamePattern) != nil else {
+                throw PluginLoadError.invalidManifestField("id", manifest.id)
+            }
+            name = manifest.id
+        }
+
+        // Compare case-insensitively: the default APFS volume treats "A" and "a" as one folder.
+        if let other = store.plugins.first(where: {
+            $0.id != manifest.id && $0.bundleName.lowercased() == name.lowercased()
+        }) {
+            logger.error("Bundle name \(name) is recorded for \(other.id), refusing to install \(manifest.id)")
+            throw GitHubPluginError.bundleNameTaken(name: name, owner: other.id)
+        }
+        let destURL = pluginsDirectory.appendingPathComponent("\(name).statusplugin")
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            let onDisk = Self.manifestID(inBundle: destURL)
+            guard onDisk == manifest.id else {
+                logger.error("\(name).statusplugin on disk is not \(manifest.id), refusing to replace it")
+                throw GitHubPluginError.bundleNameTaken(name: name, owner: onDisk)
+            }
+        }
+        return name
+    }
+
     /// Move the plugin bundle to the plugins directory, replacing any existing version.
-    private func placeBundle(_ pluginBundle: URL, in pluginsDirectory: URL) throws -> URL {
+    private func placeBundle(_ pluginBundle: URL, named bundleName: String) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
-        let destURL = pluginsDirectory.appendingPathComponent(pluginBundle.lastPathComponent)
+        let destURL = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
         do { try fm.removeItem(at: destURL) } catch CocoaError.fileNoSuchFile { /* first install */ }
         try fm.moveItem(at: pluginBundle, to: destURL)
         return destURL
@@ -366,8 +433,9 @@ final class GitHubPluginInstaller {
         // (manifest version may lag behind the tag if the plugin author forgets to bump it).
         let normalizedURL = "https://github.com/\(owner)/\(repo)"
         let bundleName = destURL.deletingPathExtension().lastPathComponent
-        let store = PluginStore.shared
-        let record: InstalledPluginRecord = if let existing = store.record(forID: manifest.id, orBundleName: bundleName) {
+        // Look up by id only: matching on the bundle name let a different plugin take over
+        // another plugin's record when their archives used the same folder name.
+        let record: InstalledPluginRecord = if let existing = store.record(forID: manifest.id) {
             existing.updating(
                 name: manifest.name,
                 version: releaseVersion,
@@ -390,7 +458,7 @@ final class GitHubPluginInstaller {
 
     /// Remove a plugin by ID.
     func uninstall(pluginID: String) throws {
-        guard let record = PluginStore.shared.record(forID: pluginID) else {
+        guard let record = store.record(forID: pluginID) else {
             logger.warning("Uninstall requested for unknown plugin ID: \(pluginID)")
             return
         }
@@ -402,7 +470,7 @@ final class GitHubPluginInstaller {
             try FileManager.default.removeItem(at: bundleURL)
         }
 
-        try PluginStore.shared.remove(id: pluginID)
+        try store.remove(id: pluginID)
         logger.info("Uninstalled plugin \(record.name)")
     }
 
@@ -419,7 +487,7 @@ final class GitHubPluginInstaller {
     func checkForUpdates() async -> [UpdateInfo] {
         var updates: [UpdateInfo] = []
 
-        for plugin in PluginStore.shared.plugins {
+        for plugin in store.plugins {
             guard let url = plugin.githubURL else {
                 continue
             }
@@ -694,6 +762,82 @@ final class GitHubPluginInstaller {
             throw GitHubPluginError.responseTooLarge(limit: limits.maxDownloadBytes)
         }
         return fetch.data
+    }
+}
+
+// MARK: - Ownership
+
+extension GitHubPluginInstaller {
+    /// A plugin id stays with the repository it was installed from. The id comes from the
+    /// downloaded manifest, so without this check another repository could publish the same id
+    /// and replace the installed plugin, along with the source its record names. A plugin
+    /// installed locally (`make dev`, or a folder copied into plugins/) is not replaced by a
+    /// download either. GitHub compares owner and repository names without case, and so does this.
+    func checkOwnership(of pluginID: String, owner: String, repo: String) throws {
+        let source = "github.com/\(owner)/\(repo)"
+        if let existing = store.record(forID: pluginID) {
+            if existing.isLocal {
+                throw GitHubPluginError.pluginIDTaken(
+                    id: pluginID, source: source,
+                    installedFrom: "a local copy (plugins/\(existing.bundleName).statusplugin)"
+                )
+            }
+            let installed = existing.githubURL.flatMap { try? parseGitHubURL($0) }
+            guard let installed,
+                  installed.owner.lowercased() == owner.lowercased(),
+                  installed.repo.lowercased() == repo.lowercased()
+            else {
+                let from = installed.map { "github.com/\($0.owner)/\($0.repo)" } ?? "an unknown source"
+                logger.error("\(pluginID) is installed from \(from), refusing to replace it from \(source)")
+                throw GitHubPluginError.pluginIDTaken(id: pluginID, source: source, installedFrom: from)
+            }
+        }
+        // A repository has one installed plugin. A release that changes the id would install
+        // next to the old plugin, which then keeps running without its own lock entry.
+        if let previous = store.plugins.first(where: { record in
+            record.id != pluginID && !record.isLocal && isInstalled(record, from: owner, repo: repo)
+        }) {
+            logger.error("\(source) has \(previous.id) installed, refusing a release with id \(pluginID)")
+            throw GitHubPluginError.pluginIDChanged(source: source, from: previous.id, to: pluginID)
+        }
+        // Another folder holding this id was placed by hand (`make dev`, or an older install under
+        // the archive's folder name that has no record yet), whatever its name. The loader
+        // registers it as a local plugin when it starts; installing next to it would leave two
+        // copies of one plugin.
+        let recordedFolder = store.record(forID: pluginID)?.bundleName.lowercased()
+        if let folder = bundleFolders(holding: pluginID).first(where: { $0.lowercased() != recordedFolder }) {
+            throw GitHubPluginError.pluginIDTaken(
+                id: pluginID, source: source, installedFrom: "a local copy (plugins/\(folder).statusplugin)"
+            )
+        }
+    }
+
+    /// Whether `record` was installed from `owner/repo`, compared without case.
+    private func isInstalled(_ record: InstalledPluginRecord, from owner: String, repo: String) -> Bool {
+        guard let installed = record.githubURL.flatMap({ try? parseGitHubURL($0) }) else {
+            return false
+        }
+        return installed.owner.lowercased() == owner.lowercased() && installed.repo.lowercased() == repo.lowercased()
+    }
+
+    /// Names (without `.statusplugin`) of the bundles in the plugins directory whose manifest has
+    /// `pluginID`, in name order.
+    private func bundleFolders(holding pluginID: String) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: pluginsDirectory.path)) ?? []
+        return names.filter { $0.hasSuffix(".statusplugin") && !$0.hasPrefix(".") }.sorted()
+            .filter { Self.manifestID(inBundle: pluginsDirectory.appendingPathComponent($0)) == pluginID }
+            .map { String($0.dropLast(".statusplugin".count)) }
+    }
+
+    /// The id in a bundle's manifest.json, or nil when it cannot be read.
+    private static func manifestID(inBundle bundle: URL) -> String? {
+        let manifestURL = bundle.appendingPathComponent("manifest.json")
+        guard (try? PluginBundleChecks.requireBundleFolder(bundle)) != nil,
+              (try? PluginBundleChecks.requireRegularFile(manifestURL, followLinks: false)) != nil
+        else {
+            return nil
+        }
+        return try? JSONDecoder().decode(DylibPluginManifest.self, from: Data(contentsOf: manifestURL)).id
     }
 }
 
