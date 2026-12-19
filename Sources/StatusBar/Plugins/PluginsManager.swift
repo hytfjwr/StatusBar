@@ -56,8 +56,9 @@ final class PluginsManager {
     /// True when plugins.yml has been edited externally since the last successful sync.
     private(set) var isDirty: Bool = false
 
-    /// In-flight sync task — used to coalesce concurrent sync() callers.
-    private var inFlightSync: Task<PluginsSyncResult, any Error>?
+    /// In-flight sync tasks by mode (frozen or not) — used to coalesce concurrent sync() callers
+    /// that asked for the same mode.
+    private var inFlightSyncs: [Bool: Task<PluginsSyncResult, any Error>] = [:]
 
     /// Tail of the serialized mutation chain (add / remove). New mutators await this so
     /// concurrent CLI installs / uninstalls cannot interleave their manifest+lock writes.
@@ -165,28 +166,32 @@ final class PluginsManager {
     /// Concurrent callers share a single in-flight sync to avoid duplicate downloads.
     /// - Parameter frozen: When true, resolves only from `plugins-lock.yml` and never contacts GitHub.
     func sync(frozen: Bool = false) async throws -> PluginsSyncResult {
-        // Coalesce concurrent sync callers (they want the same result, no point doing the work
-        // twice). Also queue behind any in-flight add/remove via the shared mutation chain so
-        // a sync mid-install doesn't clobber the lockfile from a stale snapshot.
-        if let existing = inFlightSync {
+        // Coalesce concurrent sync callers that asked for the same mode (they want the same
+        // result, no point doing the work twice). A frozen sync never joins an ordinary one,
+        // which contacts GitHub and may install new versions, nor the other way round: the other
+        // mode queues behind it. Every sync also queues behind any in-flight add/remove via the
+        // shared mutation chain so a sync mid-install doesn't clobber the lockfile from a stale
+        // snapshot.
+        if let existing = inFlightSyncs[frozen] {
             return try await existing.value
         }
         let task = Task<PluginsSyncResult, any Error> { @MainActor [weak self] () throws -> PluginsSyncResult in
             guard let self else {
                 return PluginsSyncResult()
             }
-            defer { self.inFlightSync = nil }
+            defer { self.inFlightSyncs[frozen] = nil }
             return try await self.serializeMutation { [self] in
                 try await runSync(frozen: frozen)
             }
         }
-        inFlightSync = task
+        inFlightSyncs[frozen] = task
         return try await task.value
     }
 
     private func runSync(frozen: Bool) async throws -> PluginsSyncResult {
         let manifest = manifestStore.currentManifest
         let lock = manifestStore.currentLock
+        try Self.checkSources(manifest: manifest, lock: lock)
 
         var result = PluginsSyncResult()
         var newLockEntries: [PluginsLockEntry] = []
@@ -206,19 +211,22 @@ final class PluginsManager {
             } catch {
                 logger.error("Sync failed for \(entry.source): \(error.localizedDescription)")
                 result.errors.append((source: entry.source, message: error.localizedDescription))
-                // Preserve the previous lock entry if any, so partial failures don't lose state.
-                if let existing = lock.plugins.first(where: { $0.source == entry.source }) {
+                // Preserve the previous lock entry if any, so partial failures don't lose state
+                // (in particular its checksum, whatever case the source is written in).
+                if let existing = lock.entry(forSource: entry.source) {
                     newLockEntries.append(existing)
                 }
             }
         }
 
         // Drift: registry has non-local plugins that are not declared in plugins.yml → uninstall.
-        // GitHub repository names are case-insensitive, so normalize for comparison.
-        let declaredSources = Set(manifest.plugins.map { $0.source.lowercased() })
-        for record in pluginStore.plugins where !record.isLocal {
+        // GitHub repository names are case-insensitive, so normalize for comparison. A plugin this
+        // sync installed or updated is never removed here, whatever its record says.
+        let declaredSources = Set(manifest.plugins.map(\.sourceKey))
+        let placed = Set(result.installed + result.updated)
+        for record in pluginStore.plugins where !record.isLocal && !placed.contains(record.id) {
             guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
-                  !declaredSources.contains(source.lowercased())
+                  !declaredSources.contains(PluginsManifestEntry.sourceKey(source))
             else {
                 continue
             }
@@ -264,17 +272,18 @@ final class PluginsManager {
             throw PluginsManifestError.invalidSource(source)
         }
 
+        try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         // Install first so a failure does not pollute plugins.yml.
         let outcome = try await applyEntry(entry, lock: manifestStore.currentLock, frozen: false)
 
         // GitHub repo names are case-insensitive — match the existing manifest/lock entry
         // case-insensitively so re-installing with a different casing updates rather than
         // duplicating, matching the drift-comparison convention used in runSync().
-        let target = source.lowercased()
+        let target = PluginsManifestEntry.sourceKey(source)
 
         // Persist manifest (update existing entry if present, otherwise append).
         var manifest = manifestStore.currentManifest
-        if let index = manifest.plugins.firstIndex(where: { $0.source.lowercased() == target }) {
+        if let index = manifest.plugins.firstIndex(where: { $0.sourceKey == target }) {
             manifest.plugins[index] = entry
         } else {
             manifest.plugins.append(entry)
@@ -283,7 +292,7 @@ final class PluginsManager {
 
         // Persist lock.
         var updatedLock = manifestStore.currentLock
-        if let index = updatedLock.plugins.firstIndex(where: { $0.source.lowercased() == target }) {
+        if let index = updatedLock.plugins.firstIndex(where: { $0.sourceKey == target }) {
             updatedLock.plugins[index] = outcome.lockEntry
         } else {
             updatedLock.plugins.append(outcome.lockEntry)
@@ -312,21 +321,22 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(source: String) throws {
-        let target = source.lowercased()
+        try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
+        let target = PluginsManifestEntry.sourceKey(source)
         if let record = pluginStore.plugins.first(where: {
-            PluginsManifestEntry.source(fromGitHubURL: $0.githubURL)?.lowercased() == target
+            PluginsManifestEntry.source(fromGitHubURL: $0.githubURL).map(PluginsManifestEntry.sourceKey) == target
         }) {
             try unsafeRemove(pluginID: record.id)
             return
         }
-        if manifestStore.currentLock.plugins.contains(where: { $0.source.lowercased() == target }) {
+        if manifestStore.currentLock.plugins.contains(where: { $0.sourceKey == target }) {
             // Orphan lock entry (no matching registry record). Clear manifest+lock without
             // calling installer.uninstall — there's nothing on disk to remove.
             var manifest = manifestStore.currentManifest
-            manifest.plugins.removeAll { $0.source.lowercased() == target }
+            manifest.plugins.removeAll { $0.sourceKey == target }
             try manifestStore.saveManifest(manifest)
             var lock = manifestStore.currentLock
-            lock.plugins.removeAll { $0.source.lowercased() == target }
+            lock.plugins.removeAll { $0.sourceKey == target }
             try manifestStore.saveLock(lock)
             return
         }
@@ -344,6 +354,7 @@ final class PluginsManager {
     }
 
     private func unsafeRemove(pluginID: String) throws {
+        try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         guard let record = pluginStore.record(forID: pluginID) else {
             throw PluginsManagerError.unknownPlugin(pluginID)
         }
@@ -362,13 +373,13 @@ final class PluginsManager {
         // Case-insensitive match: plugins.yml may have been hand-edited with a different
         // casing than the registry's githubURL. Without this, the bundle is gone but the
         // manifest entry survives, and next sync re-installs the plugin.
-        let target = source.lowercased()
+        let target = PluginsManifestEntry.sourceKey(source)
         var manifest = manifestStore.currentManifest
-        manifest.plugins.removeAll { $0.source.lowercased() == target }
+        manifest.plugins.removeAll { $0.sourceKey == target }
         try manifestStore.saveManifest(manifest)
 
         var lock = manifestStore.currentLock
-        lock.plugins.removeAll { $0.source.lowercased() == target }
+        lock.plugins.removeAll { $0.sourceKey == target }
         try manifestStore.saveLock(lock)
     }
 
@@ -400,7 +411,7 @@ final class PluginsManager {
         let manifest = manifestStore.currentManifest
         let lock = manifestStore.currentLock
         return manifest.plugins.map { entry in
-            let lockEntry = lock.plugins.first { $0.source == entry.source }
+            let lockEntry = lock.entry(forSource: entry.source)
             return PluginManifestEntryDTO(
                 source: entry.source,
                 declaredVersion: entry.version,
@@ -427,19 +438,20 @@ final class PluginsManager {
         lock: PluginsLock,
         frozen: Bool
     ) async throws -> EntryOutcome {
-        guard let (owner, repo) = entry.parseGitHubSource() else {
+        guard let repository = entry.parseGitHubSource() else {
             throw PluginsManifestError.invalidSource(entry.source)
         }
-        let sourceURL = "https://github.com/\(owner)/\(repo)"
-        let existingLock = lock.plugins.first { $0.source == entry.source }
+        // GitHub names are case-insensitive: re-typing the source with different casing must
+        // find the same entry, or its checksum would be skipped and then dropped.
+        let existingLock = lock.entry(forSource: entry.source)
 
         if frozen {
-            return try await applyFromLock(entry: entry, existingLock: existingLock, sourceURL: sourceURL)
+            return try await applyFromLock(entry: entry, existingLock: existingLock, repository: repository)
         }
 
         // Decide the target version.
         let targetVersion: String = if entry.isLatest {
-            try await installer.latestTagName(owner: owner, repo: repo)
+            try await installer.latestTagName(owner: repository.owner, repo: repository.repo)
         } else {
             GitHubPluginInstaller.normalizeVersion(entry.version)
         }
@@ -452,7 +464,9 @@ final class PluginsManager {
         }
 
         let installVersion: String? = entry.isLatest ? nil : entry.version
-        let install = try await installer.install(from: sourceURL, version: installVersion)
+        let install = try await installer.install(from: repository, version: installVersion) { version, zipSHA256 in
+            try Self.verifyLockedZip(version: version, zipSHA256: zipSHA256, against: existingLock)
+        }
 
         let lockEntry = PluginsLockEntry(
             source: entry.source,
@@ -467,6 +481,24 @@ final class PluginsManager {
         return EntryOutcome(lockEntry: lockEntry, record: install.record, action: action)
     }
 
+    /// Trust on first use: once plugins-lock.yml records a zip SHA-256 for a version, every later
+    /// download of that version must hash the same. A different hash means the release asset was
+    /// replaced after it was first installed. A version the lock has not seen yet (a new plugin,
+    /// an update, or an entry migrated without a checksum) passes, and its hash gets recorded.
+    /// The hash is the one computed over the downloaded zip, never the manifest's own `sha256`.
+    /// The installer runs this right after the download, before the zip is extracted.
+    static func verifyLockedZip(version: String, zipSHA256: String, against lockEntry: PluginsLockEntry?) throws {
+        guard let lockEntry,
+              let lockedSHA = lockEntry.zipSHA256,
+              GitHubPluginInstaller.normalizeVersion(lockEntry.resolvedVersion) == version
+        else {
+            return
+        }
+        guard lockedSHA.lowercased() == zipSHA256 else {
+            throw PluginsManagerError.lockedZipChanged(version: version, expected: lockedSHA, actual: zipSHA256)
+        }
+    }
+
     /// Return the registry record matching a lock entry when the installed copy is already at the
     /// target version and the lock has the asset/SHA needed for future frozen-mode restores.
     private func upToDateRecord(
@@ -475,20 +507,64 @@ final class PluginsManager {
     ) -> InstalledPluginRecord? {
         guard lockEntry.resolvedVersion == targetVersion,
               lockEntry.assetURL != nil,
-              lockEntry.zipSHA256 != nil,
-              let record = pluginStore.record(forID: lockEntry.pluginID),
-              GitHubPluginInstaller.normalizeVersion(record.version) == targetVersion
+              lockEntry.zipSHA256 != nil
+        else {
+            return nil
+        }
+        return installedRecord(matching: lockEntry, version: targetVersion)
+    }
+
+    /// The registry record for a lock entry when what is installed really is that entry: the
+    /// record has the version and comes from the same source, and its bundle is in place and
+    /// loadable. Otherwise nil, so the plugin is installed again (and checked against the pin):
+    /// a deleted bundle, or a record of the same id and version from another source, must not
+    /// pass as up to date.
+    private func installedRecord(matching lockEntry: PluginsLockEntry, version: String) -> InstalledPluginRecord? {
+        // A local plugin (`make dev`) never stands in for a managed one, even with the same
+        // homepage, id and version.
+        guard let record = pluginStore.record(forID: lockEntry.pluginID),
+              !record.isLocal,
+              GitHubPluginInstaller.normalizeVersion(record.version) == version,
+              let recordSource = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
+              PluginsManifestEntry.sourceKey(recordSource) == lockEntry.sourceKey,
+              installer.installedBundleIsIntact(bundleName: record.bundleName, pluginID: record.id)
         else {
             return nil
         }
         return record
     }
 
+    /// Run before a sync, install or removal changes anything. Every source declared in
+    /// plugins.yml must parse: a sync removes installed plugins that are not declared, so a
+    /// mistyped declaration would uninstall its plugin. A plugins-lock.yml source must parse too,
+    /// or its pin could not be matched to its declaration. Sources are compared as `sourceKey`, so
+    /// two entries that name one repository (in another case, or with `.git`) would share one
+    /// pin; refuse to guess which one is meant.
+    static func checkSources(manifest: PluginsManifest, lock: PluginsLock) throws {
+        if let malformed = manifest.plugins.first(where: { $0.parseGitHubSource() == nil }) {
+            throw PluginsManifestError.invalidSource(malformed.source)
+        }
+        if let malformed = lock.plugins.first(where: { GitHubRepository(source: $0.source) == nil }) {
+            throw PluginsManifestError.invalidSource(malformed.source)
+        }
+        if let duplicate = firstDuplicate(manifest.plugins.map(\.source)) {
+            throw PluginsManagerError.duplicateSource(duplicate, file: "plugins.yml")
+        }
+        if let duplicate = firstDuplicate(lock.plugins.map(\.source)) {
+            throw PluginsManagerError.duplicateSource(duplicate, file: "plugins-lock.yml")
+        }
+    }
+
+    private static func firstDuplicate(_ sources: [String]) -> String? {
+        var seen: Set<String> = []
+        return sources.first { !seen.insert(PluginsManifestEntry.sourceKey($0)).inserted }
+    }
+
     /// Frozen-mode application: resolve strictly from the lockfile and verify the SHA-256.
     private func applyFromLock(
         entry: PluginsManifestEntry,
         existingLock: PluginsLockEntry?,
-        sourceURL: String
+        repository: GitHubRepository
     ) async throws -> EntryOutcome {
         guard let lockEntry = existingLock else {
             throw PluginsManagerError.frozenMissingLockEntry(entry.source)
@@ -497,14 +573,12 @@ final class PluginsManager {
             throw PluginsManagerError.frozenIncompleteLockEntry(entry.source)
         }
 
-        if let record = pluginStore.record(forID: lockEntry.pluginID),
-           GitHubPluginInstaller.normalizeVersion(record.version) == lockEntry.resolvedVersion
-        {
+        if let record = installedRecord(matching: lockEntry, version: lockEntry.resolvedVersion) {
             return EntryOutcome(lockEntry: lockEntry, record: record, action: .skipped)
         }
 
         let record = try await installer.installFromLock(
-            sourceURL: sourceURL,
+            repository: repository,
             assetURL: assetURL,
             expectedSHA256: expectedSHA,
             resolvedVersion: lockEntry.resolvedVersion
@@ -547,6 +621,8 @@ enum PluginsManagerError: Error, LocalizedError {
     case localPluginNotManaged(String)
     case frozenMissingLockEntry(String)
     case frozenIncompleteLockEntry(String)
+    case lockedZipChanged(version: String, expected: String, actual: String)
+    case duplicateSource(String, file: String)
 
     var errorDescription: String? {
         switch self {
@@ -560,6 +636,13 @@ enum PluginsManagerError: Error, LocalizedError {
             "frozen sync: no lockfile entry for \(source) — run a regular sync first"
         case let .frozenIncompleteLockEntry(source):
             "frozen sync: lockfile entry for \(source) is missing asset URL or checksum — run a regular sync first"
+        case let .lockedZipChanged(version, expected, actual):
+            "The download of version \(version) does not match the SHA-256 in plugins-lock.yml"
+                + " (expected \(expected), got \(actual)). The release asset may have been replaced,"
+                + " so the plugin was not installed. If you trust the new file, remove the plugin's entry"
+                + " from plugins-lock.yml and sync again."
+        case let .duplicateSource(source, file):
+            "\(file) lists \(source) more than once (names are compared without case). Keep one entry and sync again."
         }
     }
 }

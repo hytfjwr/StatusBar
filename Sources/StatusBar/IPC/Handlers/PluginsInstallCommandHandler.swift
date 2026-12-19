@@ -21,7 +21,7 @@ struct PluginsInstallCommandHandler: CommandHandling {
         let resolvedVersion: String = if let version {
             version
         } else if let existing = manager.manifestStore.currentManifest.plugins.first(
-            where: { $0.source.lowercased() == source.lowercased() }
+            where: { $0.sourceKey == PluginsManifestEntry.sourceKey(source) }
         ) {
             existing.version
         } else {
