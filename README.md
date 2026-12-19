@@ -110,6 +110,7 @@ A plugin is a dynamic library loaded into StatusBar. It runs with your user acco
 What StatusBar checks today (v0.20.4):
 
 - Plugin zips are downloaded over HTTPS from GitHub releases.
+- Plugins are loaded only from a plugins folder that you own and no other user can write to, and each plugin's folder, `manifest.json` and `plugin.dylib` must be yours and not writable by others either. If the plugins folder was writable by others, StatusBar removes that access and loads nothing until you have checked the plugins in it and restarted. Only owner and permission bits are checked, not ACLs or the folders above it.
 - `plugins-lock.yml` records the SHA-256 of each downloaded zip. Only `sbar plugins sync --frozen` compares a download with it; a regular sync, `sbar plugins install` and the Preferences UI install whatever the release currently serves and record its hash.
 - Plugins are not signature-checked, and installing or updating one does not ask for confirmation. A `sha256` in a plugin's own `manifest.json` only detects a damaged dylib: it ships in the same archive, so it says nothing about who made it.
 

@@ -903,6 +903,49 @@ extension GitHubPluginInstaller {
 // MARK: - Placing bundles
 
 extension GitHubPluginInstaller {
+    /// Create the plugins directory owner-only (0700): every dylib in it is loaded into the app,
+    /// so no other user may be able to add one. Its parent (~/.config/statusbar) is created 0700
+    /// too when missing; an existing parent belongs to the user and is left as it is.
+    nonisolated static func createPluginsDirectory(at pluginsDirectory: URL) throws {
+        let fm = FileManager.default
+        let configDirectory = pluginsDirectory.deletingLastPathComponent()
+        try fm.createDirectory(at: configDirectory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for directory in [configDirectory, pluginsDirectory] where !fm.fileExists(atPath: directory.path) {
+            do {
+                try fm.createDirectory(
+                    at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+            } catch CocoaError.fileWriteFileExists {
+                // Created in the meantime by another writer; leave its permissions alone.
+            }
+        }
+    }
+
+    /// Throw unless the plugins directory is missing or safe to use (see
+    /// `DylibPluginLoader.checkPluginsDirectory`). Run before anything reads state from it.
+    func checkPluginsDirectoryIfPresent() throws {
+        guard FileManager.default.fileExists(atPath: pluginsDirectory.path) else {
+            return
+        }
+        try DylibPluginLoader.checkPluginsDirectory(pluginsDirectory)
+    }
+
+    /// Remove group and world write access from a staged bundle and everything in it. The walk
+    /// does not follow links; the staged tree has none (`findSinglePluginBundle`).
+    nonisolated static func removeGroupAndWorldWrite(inBundle bundle: URL) throws {
+        let fm = FileManager.default
+        let entries = try fm.subpathsOfDirectory(atPath: bundle.path).map { bundle.appendingPathComponent($0) }
+        for url in [bundle] + entries {
+            let attributes = try fm.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType != .typeSymbolicLink,
+                  let mode = attributes[.posixPermissions] as? Int, mode & 0o022 != 0
+            else {
+                continue
+            }
+            try fm.setAttributes([.posixPermissions: mode & ~0o022], ofItemAtPath: url.path)
+        }
+    }
+
     /// Largest data file `carryOverDataFiles` copies into an updated bundle.
     nonisolated static let maxCarriedFileBytes = 1_048_576
 
@@ -1069,7 +1112,9 @@ extension GitHubPluginInstaller {
         previousRecord: InstalledPluginRecord?
     ) throws -> URL {
         let fm = FileManager.default
-        try fm.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
+        try Self.createPluginsDirectory(at: pluginsDirectory)
+        // Fail closed, as the loader does: a folder others can write to could already hold code.
+        try DylibPluginLoader.checkPluginsDirectory(pluginsDirectory)
         let destURL = pluginsDirectory.appendingPathComponent("\(bundleName).statusplugin")
         let stagingDir = pluginsDirectory.appendingPathComponent(
             "\(PluginUpdateBackups.stagingPrefix)\(UUID().uuidString)"
@@ -1081,6 +1126,8 @@ extension GitHubPluginInstaller {
 
         try fm.moveItem(at: pluginBundle, to: stagingDir.appendingPathComponent(pluginBundle.lastPathComponent))
         let staged = try Self.findSinglePluginBundle(in: stagingDir)
+        // unzip keeps the archive's permissions; the loader refuses a bundle others can write to.
+        try Self.removeGroupAndWorldWrite(inBundle: staged)
         var notCarried: [String] = []
         if fm.fileExists(atPath: destURL.path) {
             notCarried = try Self.carryOverDataFiles(from: destURL, into: staged)
