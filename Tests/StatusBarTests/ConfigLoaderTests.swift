@@ -124,6 +124,17 @@ struct ConfigLoaderBootstrapTests {
         #expect(reloaded.global.bar.height == Double(PreferencesModel.Defaults.barHeight))
     }
 
+    @Test("First launch creates a missing config directory owner-only")
+    func firstLaunchCreatesOwnerOnlyDirectory() throws {
+        let dir = tempFileURL().deletingLastPathComponent().appendingPathComponent("statusbar")
+        let url = dir.appendingPathComponent("config.yml")
+
+        _ = ConfigLoader.performBootstrapLoad(fileURL: url)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: dir.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o700)
+    }
+
     @Test("Existing valid YAML loads without rewriting disk")
     func validFileLoadsCleanly() throws {
         let url = tempFileURL()

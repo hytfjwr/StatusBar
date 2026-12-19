@@ -74,6 +74,20 @@ struct PluginSourceParserTests {
         #expect(try PluginSourceParser.normalize("github:acme/foo.git") == "github:acme/foo")
     }
 
+    @Test(arguments: ["acme/foo.git.git", "github:acme/foo.GIT.git", "https://github.com/acme/foo.git.git"])
+    func `a name still ending in .git after one is dropped is refused`(input: String) {
+        #expect(throws: PluginSourceParser.ParseError.self) {
+            try PluginSourceParser.normalize(input)
+        }
+    }
+
+    @Test
+    func `normalizing a normalized source returns it unchanged`() throws {
+        let normalized = try PluginSourceParser.normalize("https://github.com/Acme/Foo.GIT")
+        #expect(normalized == "github:Acme/Foo")
+        #expect(try PluginSourceParser.normalize(normalized) == normalized)
+    }
+
     @Test
     func `http URL is also accepted`() throws {
         #expect(try PluginSourceParser.normalize("http://github.com/acme/foo") == "github:acme/foo")

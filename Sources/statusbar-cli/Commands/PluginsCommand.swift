@@ -25,7 +25,10 @@ struct PluginsSyncCommand: ParsableCommand {
         abstract: "Reconcile installed plugins with plugins.yml"
     )
 
-    @Flag(name: .long, help: "Resolve from plugins-lock.yml only; do not contact GitHub")
+    @Flag(
+        name: .long,
+        help: "Install plugins-lock.yml versions without resolving releases (may still download the recorded assets)"
+    )
     var frozen: Bool = false
 
     func run() throws {
@@ -108,6 +111,8 @@ struct PluginsInstallCommand: ParsableCommand {
             throw ValidationError(error.localizedDescription)
         }
 
+        // The app asks the user to approve new plugin code, and this call waits for the answer.
+        FileHandle.standardError.write(Data("If StatusBar asks to confirm the install, answer there within 2 minutes.\n".utf8))
         let payload = try IPCClient.send(.pluginsInstall(source: normalizedSource, version: version))
         guard case let .pluginInstalled(installed) = payload else {
             throw ExitCode.failure
@@ -208,11 +213,14 @@ enum PluginSourceParser {
         // that GitHubPluginInstaller.parseGitHubURL stores on the registry record. Without
         // this, plugins.yml carries `github:owner/repo.git` while the registry sees
         // `github:owner/repo`, and sync()'s drift check uninstalls + reinstalls every run.
+        // The app reads sources with the same rule (GitHubRepository): one `.git` is dropped, and
+        // a name that still ends in `.git` (`foo.git.git`) is refused instead of being read as
+        // another repository.
         var repo = parts[1]
-        if repo.hasSuffix(".git") {
+        if repo.lowercased().hasSuffix(".git") {
             repo = repo.dropLast(4)
         }
-        guard validateSegment(repo) else {
+        guard validateSegment(repo), !repo.lowercased().hasSuffix(".git") else {
             throw ParseError.invalidFormat(input)
         }
         return "github:\(parts[0])/\(repo)"

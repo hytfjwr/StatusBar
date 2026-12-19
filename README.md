@@ -38,6 +38,19 @@ make run-dev   # Debug build
 make run-app   # Release build
 ```
 
+### Code signing and Gatekeeper
+
+Releases since v0.20.4 are signed with a self-signed certificate named "StatusBar Self-Signed". They are **not notarized** by Apple: there is no Developer ID. The Homebrew cask removes the quarantine attribute after install (`xattr -cr` on `StatusBar.app`), which is why Gatekeeper does not block the app. Installing through the cask therefore means trusting the GitHub release and the [hytfjwr/tap](https://github.com/hytfjwr/homebrew-tap) cask, without Apple's notarization check.
+
+Because every release is signed with the same certificate, macOS keeps the privacy permissions you granted (Apple Events, Bluetooth, Calendars, Microphone) across updates. A name can be copied by anyone, so to check that an app really carries this certificate, compare its SHA-1 fingerprint:
+
+```bash
+cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/StatusBar.app && shasum -a 1 codesign0
+# 25f2829e44f7257e5a556082dfd719830ab22d50  codesign0
+```
+
+Builds from source are signed ad hoc unless you pass `SIGN_IDENTITY`.
+
 ## Built-in Widgets
 
 | Widget | Description | Update |
@@ -68,12 +81,14 @@ StatusBar supports third-party plugins distributed as `.statusplugin.zip` archiv
 
 Plugin state lives in two YAML files alongside `config.yml`:
 
-- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. Safe to commit alongside your dotfiles.
-- **`~/.config/statusbar/plugins-lock.yml`** — resolved snapshot. Auto-generated and updated by sync; records the exact tag, asset URL, and zip SHA-256 needed to reinstall the same versions on another machine.
+- **`~/.config/statusbar/plugins.yml`** — declarative manifest. Each entry is `source: github:owner/repo` plus `version: "1.2.0"` (exact) or `version: latest`. Sources are compared without case and without a trailing `.git`, so `github:Owner/Repo.git` names the same plugin as `github:owner/repo`; only one `.git` is dropped, and a source that does not parse (such as `github:owner/repo.git.git`), in plugins.yml or plugins-lock.yml, stops a sync before anything changes. It holds no secrets, so it can live in your dotfiles, but it decides which code StatusBar downloads and runs: review changes to it as you would a script, and prefer exact versions over `latest` for repositories you do not control.
+- **`~/.config/statusbar/plugins-lock.yml`** — resolved snapshot. Auto-generated and updated by sync; records the resolved version, asset URL, and zip SHA-256 needed to reinstall the same versions on another machine. Versions are recorded without a leading `v` (release `v1.2.0` is recorded as `1.2.0`), not as the exact tag. Entries created when `plugins.yml` was first generated from installed plugins have no asset URL or checksum until the next regular sync records them.
 
-GUI install/uninstall, manual edits, `sbar plugins install/uninstall`, and `sbar plugins sync` all update the same files. A "Sync Plugins" button in Preferences (and `sbar plugins sync`) reconciles the manifest with what's installed: missing plugins are downloaded, declared updates applied, and plugins removed from `plugins.yml` are auto-uninstalled.
+GUI install/uninstall, manual edits, `sbar plugins install/uninstall`, and `sbar plugins sync` all update the same files. A "Sync Plugins" button in Preferences (and `sbar plugins sync`) reconciles the manifest with what's installed: missing plugins are downloaded, declared updates applied, and plugins removed from `plugins.yml` are auto-uninstalled. Each plugin's result is reported on its own: one that fails or that you decline in the confirmation dialog does not stop the others. When any entry fails or is declined, plugins no longer in `plugins.yml` are kept (with their lockfile entries) until a sync goes through, since the failed entry may be meant to replace one, and a sync that installs, updates and removes nothing does not rewrite `plugins-lock.yml` (undoing an update can still put an entry back). The Preferences button loads what it installed or updated right away; `sbar plugins sync` places new and updated plugins on disk, and they are loaded at the next start of StatusBar; an update that does not load then is undone while its previous version is still there (see below, including the known limits). A missing or empty `plugins.yml` does not count as "no plugins" while plugins are installed from it: sync, install and uninstall refuse to run until it is restored. To remove every plugin, write `plugins: []`. While either file cannot be read, or changes on disk during an operation, nothing is changed.
 
-Run `sbar plugins sync --frozen` to install strictly from the lockfile without contacting GitHub — useful for CI or restoring a known-good environment.
+Run `sbar plugins sync --frozen` to install the versions recorded in the lockfile instead of resolving them — useful for restoring a known-good environment. It does not look up releases or `latest` through the GitHub API and ignores the versions in `plugins.yml`. For each entry, a plugin is left alone only when it is installed from the same source at the locked version and its folder is in place, holds the locked plugin id, and passes the checks the loader runs before loading (manifest, StatusBarKit compatibility, dylib, owner and permissions). A local plugin never counts as the locked one. Otherwise the plugin is downloaded from the asset URL recorded in the lockfile (still a GitHub download) and refused if its zip SHA-256 differs from the recorded one, if the URL is not a release download of the locked repository, or if the downloaded plugin is not the locked plugin id. A regular sync skips a plugin the same way. An entry with no complete lockfile record fails. As in a regular sync, plugins installed from GitHub that are not in `plugins.yml` are uninstalled; local plugins (bundles placed in the plugins folder directly, such as a plugin's `make dev` build) are never removed by sync.
+
+A frozen request never joins a regular sync that is already running (or the other way round): it waits for it and then runs on its own. Like a regular sync, the command returns at once and reports the result as a notification.
 
 From the CLI:
 
@@ -84,7 +99,35 @@ sbar plugins install https://github.com/hytfjwr/statusbar-plugin-spotify  # clon
 sbar plugins uninstall hytfjwr/statusbar-plugin-spotify
 ```
 
-Install resolves `--version` against GitHub releases (omit it to pick `latest`, or to preserve a pin already in `plugins.yml`), downloads the `.statusplugin.zip` asset, updates the manifest + lockfile, and hot-loads the dylib so the widget appears without restart. Uninstall reverses all of that.
+Install resolves `--version` against GitHub releases (omit it to pick `latest`, or to keep a version already pinned in `plugins.yml`), downloads the `.statusplugin.zip` asset, asks in StatusBar for confirmation before placing it (see below; the command waits for the answer, and a declined or unanswered dialog installs nothing), updates the manifest + lockfile, and hot-loads the dylib so the widget appears without restart. A plugin that is already installed at that version is left as it is, and one turned off in Preferences is installed but not loaded. When an update does not load, the previous version, its registry entry and its lockfile entry are put back and the command reports the failure; a first install that does not load stays installed and is listed under load errors. If the new version cannot be recorded in `plugins.yml` or `plugins-lock.yml`, the install is undone the same way. StatusBar records each install and update in `plugins/.pending-updates.json` before it changes anything, and the next start uses that record to settle one that a crash or a quit cut off: an update that got as far as recording its version is kept if the new version loads, anything earlier is undone, and the previous version is deleted only after the new one has loaded and is still in place. If the previous version has gone missing and the installed copy is not it, the update cannot be undone: the plugin is not loaded and a notification says so; uninstall it and install it again. An undo puts a lockfile entry back only while it is still the one the update wrote, so an entry you edited is kept. If that file cannot be read, StatusBar keeps every previous version, does not load the plugins that have one, and pauses installs, updates and uninstalls until the file is fixed or removed and StatusBar restarts. An update keeps the data files a plugin stores in its own folder (files that are not code; a file the new version ships itself wins). Other entries of the old version, such as folders, are not kept, and a notification names them; a data file over 1 MiB stops the update. Uninstall reverses all of that.
+
+Known limits of installs and updates:
+
+- If you edit `plugins-lock.yml` after `sbar plugins sync` placed an update and before StatusBar restarts, the restart can keep that update even though its checksum is no longer the pinned one.
+- If `plugins/.pending-updates.json` cannot be read after a crash during a plugin's first install, that plugin can still load.
+- When an update joins an earlier one that was placed but not loaded yet and is undone after a temporary registry error, the sync can write the earlier update's checksum back while the previous version is installed.
+- After a crash during a first install while there is no `plugins.yml` yet, the next start can add that plugin to `plugins.yml` and `plugins-lock.yml` before it undoes the install.
+- When two installs of the same plugin overlap, the version that gets loaded, and reported, can be the later one.
+- Turning on a plugin that was not loaded can call its widgets' `start()` more than once.
+- A file the new version ships with the same name as a data file of the old version replaces that data file without a notification, whatever its size.
+
+Plugins installed from GitHub are placed in `~/.config/statusbar/plugins/<plugin id>.statusplugin` (plugins installed earlier keep their folder). A bundle you put there yourself, such as a plugin's `make dev` build, may use any folder name; StatusBar registers it as a local plugin. Keep one copy of each plugin: a local copy of a plugin that is also installed from `plugins.yml` is not loaded (Preferences lists it under load errors), and installing a plugin from GitHub is refused while a local copy of it is in the folder. To try a development build of an installed plugin, uninstall the installed one first. A repository keeps one plugin id: an update whose release changes the plugin id is refused; uninstall the plugin and install it again.
+
+### Plugin trust
+
+A plugin is a dynamic library loaded into StatusBar. It runs with your user account's access and with the privacy permissions you granted StatusBar. Install only plugins whose author you trust.
+
+What StatusBar checks today (v0.20.4):
+
+- Plugin zips are downloaded over HTTPS from GitHub releases.
+- Plugins are loaded only from a plugins folder that you own and no other user can write to, and each plugin's folder, `manifest.json` and `plugin.dylib` must be yours and not writable by others either. If the plugins folder was writable by others, StatusBar removes that access and loads nothing until you have checked the plugins in it and restarted. Only owner and permission bits are checked, not ACLs or the folders above it.
+- `plugins-lock.yml` records the SHA-256 of each downloaded zip. Every sync (frozen or not), `sbar plugins install` and the Preferences UI compare a download of a version the lockfile already records with that hash, before unpacking it, and refuse a different file. A version the lockfile has not seen yet is trusted on first use and its hash recorded. The `sha256` in a plugin's own `manifest.json` is not used for this: it ships in the same archive, so it says nothing about who made it.
+- Before a downloaded plugin is placed, StatusBar shows its id, repository, version and the start of its zip SHA-256, and asks you to confirm (Cancel is the default button; an alert left unanswered for two minutes counts as declined). It asks for every first install, every change from the installed version (even to a version the lockfile records), and a download for a lockfile entry that has no checksum yet. It does not ask when the lockfile already records this plugin, version and checksum and the installed version stays the same, such as restoring a deleted plugin folder or restoring `plugins.yml` and `plugins-lock.yml` onto a new machine.
+- Plugins are not signature-checked: an unsigned plugin installs like any other.
+
+Planned, not yet released:
+
+- Official plugins (the ones listed below) verified by code signature.
 
 ### Official Plugins
 
@@ -291,6 +334,8 @@ Any stdout starting with `{` is parsed this way; all fields are optional and ove
 
 Custom widgets are hot-reloaded along with the rest of `config.yml` — add, edit, or remove an entry and save the file to see the change immediately.
 
+> **Treat `config.yml` like a script.** `script` and `clickScript` run arbitrary shell commands as your user, with the privacy permissions granted to StatusBar, and edits take effect as soon as the file is saved. Do not use a `config.yml` (or a dotfiles repository providing one) from a source you would not run a shell script from, and keep it writable only by you.
+
 ## CLI (`sbar`)
 
 StatusBar includes a command-line tool `sbar` for controlling the app from the terminal or scripts. It communicates with the running app via Unix domain socket.
@@ -344,7 +389,7 @@ sbar toast --title "Error" --level error --action-label "Open Logs" --action "op
 sbar plugins list
 sbar plugins list --json
 sbar plugins sync
-sbar plugins sync --frozen                # install strictly from plugins-lock.yml, no network resolution
+sbar plugins sync --frozen                # install the versions in plugins-lock.yml without looking up releases (may download recorded assets)
 sbar plugins install owner/repo           # accepts owner/repo, github:owner/repo, or https URL
 sbar plugins install owner/repo --version 1.2.0
 sbar plugins install owner/repo --json    # emit InstalledPluginDTO for scripts
@@ -503,6 +548,10 @@ The `sbar set --global` command uses dot-separated key paths matching the YAML c
 | Notifications | `notifications.batteryLow`, `notifications.batteryThreshold`, `notifications.cpuHigh`, `notifications.cpuThreshold`, `notifications.memoryHigh`, `notifications.memoryThreshold`, `notifications.bluetoothBatteryLow`, `notifications.bluetoothBatteryThreshold` |
 
 </details>
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 
