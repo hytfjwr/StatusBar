@@ -17,7 +17,8 @@ enum GitHubPluginError: Error, LocalizedError {
     case extractionFailed(any Error)
     case manifestMissing
     case untrustedDownloadURL(String)
-    case rateLimited
+    /// `resetAt` is when GitHub says to retry, if the response said.
+    case rateLimited(resetAt: Date?)
     case zipSHA256Mismatch(expected: String, actual: String)
     case unsafeArchiveEntry(String)
     case pluginBundleCount(Int)
@@ -49,8 +50,11 @@ enum GitHubPluginError: Error, LocalizedError {
             "Downloaded plugin does not contain a valid manifest.json"
         case let .untrustedDownloadURL(url):
             "Download URL is not from a trusted GitHub domain: \(url)"
-        case .rateLimited:
-            "GitHub API rate limit exceeded. Try again later or configure a personal access token."
+        case let .rateLimited(resetAt?):
+            "GitHub's API rate limit for unauthenticated requests was reached. "
+                + "Try again after \(resetAt.formatted(date: .omitted, time: .shortened))."
+        case .rateLimited(resetAt: nil):
+            "GitHub's API rate limit for unauthenticated requests was reached. Wait a while and try again."
         case let .zipSHA256Mismatch(expected, actual):
             "Lockfile SHA-256 mismatch — expected \(expected), got \(actual)"
         case let .unsafeArchiveEntry(path):
@@ -617,7 +621,7 @@ final class GitHubPluginInstaller {
             throw GitHubPluginError.noReleaseFound
         }
         if httpResponse.statusCode == 403 || httpResponse.statusCode == 429 {
-            throw GitHubPluginError.rateLimited
+            throw GitHubPluginError.rateLimited(resetAt: Self.rateLimitReset(from: httpResponse))
         }
         guard httpResponse.statusCode == 200 else {
             throw GitHubPluginError.noReleaseFound
@@ -654,7 +658,7 @@ final class GitHubPluginInstaller {
         // Distinguish rate limiting from "no release"
         if httpResponse.statusCode == 403 || httpResponse.statusCode == 429 {
             logger.warning("GitHub API rate limited (HTTP \(httpResponse.statusCode)) for \(owner)/\(repo)")
-            throw GitHubPluginError.rateLimited
+            throw GitHubPluginError.rateLimited(resetAt: Self.rateLimitReset(from: httpResponse))
         }
 
         guard httpResponse.statusCode == 200 else {
@@ -677,6 +681,18 @@ final class GitHubPluginInstaller {
             throw GitHubPluginError.untrustedDownloadURL(rejected.host() ?? "unknown")
         }
         return (fetch.data, fetch.response)
+    }
+
+    /// When a rate-limited request may be retried: `retry-after` (seconds, sent for secondary
+    /// limits) wins, else `x-ratelimit-reset` (Unix time the hourly quota resets).
+    nonisolated static func rateLimitReset(from response: HTTPURLResponse, now: Date = Date()) -> Date? {
+        if let retryAfter = response.value(forHTTPHeaderField: "retry-after").flatMap(TimeInterval.init) {
+            return now.addingTimeInterval(retryAfter)
+        }
+        if let reset = response.value(forHTTPHeaderField: "x-ratelimit-reset").flatMap(TimeInterval.init) {
+            return Date(timeIntervalSince1970: reset)
+        }
+        return nil
     }
 
     func downloadAsset(url: String) async throws -> Data {

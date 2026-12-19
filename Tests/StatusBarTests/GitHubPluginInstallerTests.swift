@@ -132,4 +132,43 @@ struct GitHubPluginInstallerTests {
     func noFalseUpdate(installed: String, latestTag: String, expected: Bool) {
         #expect(GitHubPluginInstaller.needsUpdate(installed: installed, latestTag: latestTag) == expected)
     }
+
+    // MARK: - Rate limit
+
+    private func rateLimitedResponse(_ headers: [String: String]) throws -> HTTPURLResponse {
+        let url = try #require(URL(string: "https://api.github.com/repos/o/r/releases/latest"))
+        return try #require(HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/1.1", headerFields: headers))
+    }
+
+    @Test("Reads the reset time from x-ratelimit-reset")
+    func rateLimitResetHeader() throws {
+        let response = try rateLimitedResponse(["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"])
+        #expect(GitHubPluginInstaller.rateLimitReset(from: response) == Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    @Test("Prefers retry-after, sent for secondary rate limits")
+    func rateLimitRetryAfter() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let response = try rateLimitedResponse(["Retry-After": "60", "X-RateLimit-Reset": "1700000000"])
+        #expect(GitHubPluginInstaller.rateLimitReset(from: response, now: now) == Date(timeIntervalSince1970: 1_060))
+    }
+
+    @Test("No reset time when the response gives none")
+    func rateLimitNoHeaders() throws {
+        #expect(try GitHubPluginInstaller.rateLimitReset(from: rateLimitedResponse([:])) == nil)
+    }
+
+    @Test("The rate-limit message says what happened and when to retry, and does not mention tokens")
+    func rateLimitMessage() throws {
+        let reset = Date(timeIntervalSince1970: 1_700_000_000)
+        let withReset = try #require(GitHubPluginError.rateLimited(resetAt: reset).errorDescription)
+        #expect(withReset.contains("unauthenticated requests"))
+        #expect(withReset.contains(reset.formatted(date: .omitted, time: .shortened)))
+
+        let withoutReset = try #require(GitHubPluginError.rateLimited(resetAt: nil).errorDescription)
+        #expect(withoutReset.contains("try again"))
+        for message in [withReset, withoutReset] {
+            #expect(!message.localizedCaseInsensitiveContains("token"))
+        }
+    }
 }
