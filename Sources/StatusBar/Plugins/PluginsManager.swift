@@ -283,16 +283,33 @@ final class PluginsManager {
         }
 
         // Drift: registry has non-local plugins that are not declared in plugins.yml → uninstall.
-        // GitHub repository names are case-insensitive, so normalize for comparison. A plugin this
-        // sync installed or updated is never removed here, whatever its record says.
-        let declaredSources = Set(manifest.plugins.map(\.sourceKey))
-        // A declined or failed entry may be the replacement for an undeclared plugin (the source
-        // was edited to point at a new repository): keep the old plugin and its pin until a sync
-        // goes through, so declining leaves the installation as it was.
-        let postponeRemovals = !result.declined.isEmpty || !result.errors.isEmpty
-        if postponeRemovals {
-            newLockEntries += lock.plugins.filter { !declaredSources.contains($0.sourceKey) }
+        // GitHub repository names are case-insensitive, so normalize for comparison. A declined or
+        // failed entry may be the replacement for an undeclared plugin (the source was edited to
+        // point at a new repository): keep the old plugin and its pin until a sync goes through,
+        // so declining leaves the installation as it was.
+        newLockEntries += try uninstallDrift(manifest: manifest, lock: lock, result: &result)
+
+        // Rewrite the lock only when it changed: a sync that skipped or declined everything leaves
+        // the file (or its absence) as it was.
+        let newLock = PluginsLock(plugins: newLockEntries)
+        if newLock != lock {
+            try manifestStore.saveLock(newLock)
         }
+        isDirty = false
+        return result
+    }
+
+    /// Uninstalls managed plugins that plugins.yml no longer declares, unless an entry was
+    /// declined or failed: then the removals are postponed, and the undeclared plugins' lock
+    /// entries are returned so their pins are kept.
+    private func uninstallDrift(
+        manifest: PluginsManifest,
+        lock: PluginsLock,
+        result: inout PluginsSyncResult
+    ) throws -> [PluginsLockEntry] {
+        let declaredSources = Set(manifest.plugins.map(\.sourceKey))
+        let postponeRemovals = !result.declined.isEmpty || !result.errors.isEmpty
+        // A plugin this sync installed or updated is never removed here, whatever its record says.
         let placed = Set(result.installed + result.updated)
         for record in pluginStore.plugins where !record.isLocal && !placed.contains(record.id) {
             guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL),
@@ -314,15 +331,7 @@ final class PluginsManager {
                 result.errors.append((source: source, message: error.localizedDescription))
             }
         }
-
-        // Rewrite the lock only when it changed: a sync that skipped or declined everything leaves
-        // the file (or its absence) as it was.
-        let newLock = PluginsLock(plugins: newLockEntries)
-        if newLock != lock {
-            try manifestStore.saveLock(newLock)
-        }
-        isDirty = false
-        return result
+        return postponeRemovals ? lock.plugins.filter { !declaredSources.contains($0.sourceKey) } : []
     }
 
     // MARK: - GUI helpers
