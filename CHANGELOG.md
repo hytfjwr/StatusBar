@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-20
+
+- feat: check official plugins' code signature before loading them (warn only) (#178)
+
 - feat: check the code signature of official plugins (`hytfjwr/statusbar-plugin-*`) before loading them. This release only warns when a signature cannot be verified; update your official plugins, since a future version will refuse them.
 
 ## [0.21.0] - 2026-12-20
