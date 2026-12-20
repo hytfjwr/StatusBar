@@ -47,6 +47,15 @@ final class ConfigLoader {
     /// Guards against write-back during apply (hot-reload or bootstrap).
     private var isApplying = false
 
+    /// Set by `bootstrap()`. Before it, `currentConfig` and the live models hold defaults that were
+    /// never loaded from disk, so a write would replace the user's widgets and widget settings.
+    private var isBootstrapped = false
+
+    /// True once `scheduleWrite()` has queued a write, until `teardown()`.
+    var hasScheduledWrite: Bool {
+        writeTask != nil
+    }
+
     private var fsDebounceTask: Task<Void, Never>?
 
     /// True when bootstrap created a fresh config (no existing file).
@@ -104,6 +113,7 @@ final class ConfigLoader {
     func bootstrap() {
         let fm = FileManager.default
         let outcome = Self.performBootstrapLoad(fileURL: fileURL)
+        isBootstrapped = true
 
         switch outcome {
         case let .loaded(config):
@@ -218,7 +228,7 @@ final class ConfigLoader {
 
     /// Debounced write — called by PreferencesModel/WidgetRegistry/Settings on change.
     func scheduleWrite() {
-        guard !isApplying else {
+        guard isBootstrapped, !isApplying else {
             return
         }
         writeTask?.cancel()

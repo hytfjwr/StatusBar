@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class WidgetRegistry: WidgetRegistryProtocol {
-    static let shared = WidgetRegistry()
+    static let shared = WidgetRegistry(store: WidgetLayoutStore())
 
     /// Called after layout is persisted. Used to decouple from PreferencesModel.
     var onLayoutDidChange: (@MainActor () -> Void)?
@@ -21,10 +21,13 @@ final class WidgetRegistry: WidgetRegistryProtocol {
     /// Retain plugin instances to prevent deallocation after registration
     private var plugins: [any StatusBarPlugin] = []
 
-    private let store = WidgetLayoutStore()
+    private let store: any WidgetLayoutStoring
     private var registrationOrder = 0
 
-    private init() {
+    /// The app uses `shared`. Tests create their own registry with a store that never touches
+    /// the user's config.yml.
+    init(store: any WidgetLayoutStoring) {
+        self.store = store
         layout = store.load()
     }
 
