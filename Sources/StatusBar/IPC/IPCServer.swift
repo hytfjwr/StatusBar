@@ -12,7 +12,8 @@ private let logger = Logger(subsystem: "com.statusbar", category: "IPCServer")
 /// GCD executes them on a background queue.
 private func makeAcceptSource(
     fd: Int32,
-    dispatcher: CommandDispatcher
+    dispatcher: CommandDispatcher,
+    verifier: IPCPeerVerifier
 ) -> DispatchSourceRead {
     let source = DispatchSource.makeReadSource(
         fileDescriptor: fd,
@@ -25,7 +26,7 @@ private func makeAcceptSource(
             return
         }
         logger.debug("IPC accepted client (fd=\(clientFD))")
-        handleClient(fd: clientFD, dispatcher: dispatcher)
+        handleClient(fd: clientFD, dispatcher: dispatcher, verifier: verifier)
     }
     source.setCancelHandler {
         close(fd)
@@ -34,12 +35,26 @@ private func makeAcceptSource(
     return source
 }
 
-/// Handle a single IPC client connection on a detached task.
-private func handleClient(fd: Int32, dispatcher: CommandDispatcher) {
+/// Handle a single IPC client connection on a detached task. Call right after `accept`.
+func handleClient(fd: Int32, dispatcher: CommandDispatcher, verifier: IPCPeerVerifier) {
+    // Before anything else: a client can hang up at any point (a rejected one, or sbar exiting during a
+    // long plugin install), and a write to it must fail with EPIPE rather than raise SIGPIPE in the app.
+    guard disableSIGPIPE(fd: fd) else {
+        logger.error("IPC could not set SO_NOSIGPIPE (errno \(errno)); closing the connection")
+        close(fd)
+        return
+    }
     Task.detached {
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        do throws(IPCPeerRejection) {
+            try verifier.verify(clientFD: fd)
+        } catch {
+            rejectClient(fd: fd, rejection: error)
+            return
+        }
 
         let request: IPCRequest
         do {
@@ -82,6 +97,27 @@ private func handleClient(fd: Int32, dispatcher: CommandDispatcher) {
         } catch {
             logger.error("IPC failed to encode response: \(error)")
         }
+    }
+}
+
+/// Makes writes to a peer that has hung up fail with EPIPE instead of raising SIGPIPE.
+func disableSIGPIPE(fd: Int32) -> Bool {
+    var one: Int32 = 1
+    return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+}
+
+/// Answer a refused client with an error it can print, then close the connection.
+/// Nothing is read from it: a refused peer gets no input parsed and cannot hold a worker by sending
+/// slowly. The response's request ID is empty; sbar does not match it.
+private func rejectClient(fd: Int32, rejection: IPCPeerRejection) {
+    defer { close(fd) }
+    let pid = ipcPeerPID(fd: fd).map(String.init) ?? "unknown"
+    logger.error("IPC rejected client (pid \(pid, privacy: .public)): \(String(describing: rejection), privacy: .public)")
+
+    let response = IPCResponse(requestID: "", result: .failure(.internalError(rejection.clientMessage)))
+    guard let frame = try? IPCFraming.encode(response), IPCFraming.writeFrame(fd: fd, data: frame) else {
+        logger.debug("IPC failed to send the rejection to the client")
+        return
     }
 }
 
@@ -129,6 +165,7 @@ final class IPCServer {
     private var serverFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private let dispatcher = CommandDispatcher()
+    private lazy var peerVerifier = IPCPeerVerifier(policy: .current())
     private let socketPath = ipcSocketPath()
 
     private init() {}
@@ -167,7 +204,13 @@ final class IPCServer {
             return
         }
 
-        acceptSource = makeAcceptSource(fd: serverFD, dispatcher: dispatcher)
+        switch peerVerifier.policy {
+        case let .requirement(requirement):
+            logger.info("IPC clients must satisfy: \(requirement, privacy: .public)")
+        case let .rejectAll(reason):
+            logger.error("IPC refuses every client: \(reason, privacy: .public)")
+        }
+        acceptSource = makeAcceptSource(fd: serverFD, dispatcher: dispatcher, verifier: peerVerifier)
 
         // swiftformat:disable:next redundantSelf
         logger.info("IPC server listening on \(self.socketPath)")
