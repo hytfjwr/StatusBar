@@ -152,3 +152,21 @@ struct ConfigLoaderBootstrapTests {
         #expect(before == after)
     }
 }
+
+// MARK: - ConfigLoaderWriteGuardTests
+
+@MainActor
+struct ConfigLoaderWriteGuardTests {
+    /// The test process never calls bootstrap(). A write queued here would replace the real
+    /// ~/.config/statusbar/config.yml with empty widgets and widget settings.
+    @Test("scheduleWrite before bootstrap() queues no write")
+    func scheduleWriteBeforeBootstrapQueuesNothing() {
+        let loader = ConfigLoader.shared
+        // If the guard regresses, cancel the queued write so the real file stays untouched.
+        defer { loader.teardown() }
+
+        loader.scheduleWrite()
+
+        #expect(!loader.hasScheduledWrite)
+    }
+}

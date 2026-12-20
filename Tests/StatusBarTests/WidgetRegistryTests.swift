@@ -7,8 +7,6 @@ import Testing
 // MARK: - FakeLifecycleWidget
 
 /// Minimal StatusBarWidget used to observe start()/stop() calls in lifecycle tests.
-/// IDs use the `"test-fake-"` prefix so they don't collide with real widgets in the
-/// shared WidgetRegistry singleton.
 @MainActor
 final class FakeLifecycleWidget: StatusBarWidget {
     let id: String
@@ -33,6 +31,23 @@ final class FakeLifecycleWidget: StatusBarWidget {
 
     func body() -> some View {
         EmptyView()
+    }
+}
+
+// MARK: - RecordingLayoutStore
+
+/// Loads an empty layout and only counts saves, so a test registry never reaches
+/// `ConfigLoader.shared` and the user's config.yml.
+@MainActor
+final class RecordingLayoutStore: WidgetLayoutStoring {
+    private(set) var saveCount = 0
+
+    func load() -> [WidgetLayoutEntry] {
+        []
+    }
+
+    func save() {
+        saveCount += 1
     }
 }
 
@@ -75,10 +90,9 @@ struct WidgetRegistryTests {
     /// hot-reload / preset switches correctly activate newly-visible widgets.
     @Test("applyLayout starts widgets that become visible")
     func applyLayoutStartsNewlyVisibleWidget() {
-        let registry = WidgetRegistry.shared
-        let widget = FakeLifecycleWidget(id: "test-fake-becomes-visible-\(UUID().uuidString)")
+        let registry = WidgetRegistry(store: RecordingLayoutStore())
+        let widget = FakeLifecycleWidget(id: "test-fake-becomes-visible")
         registry.register(widget)
-        defer { registry.unregisterWidgets(ids: [widget.id]) }
 
         // Baseline: widget hidden.
         registry.applyLayout([
@@ -100,10 +114,9 @@ struct WidgetRegistryTests {
     /// timers / observers held by the widget are released on hot-reload.
     @Test("applyLayout stops widgets that become hidden")
     func applyLayoutStopsNewlyHiddenWidget() {
-        let registry = WidgetRegistry.shared
-        let widget = FakeLifecycleWidget(id: "test-fake-becomes-hidden-\(UUID().uuidString)")
+        let registry = WidgetRegistry(store: RecordingLayoutStore())
+        let widget = FakeLifecycleWidget(id: "test-fake-becomes-hidden")
         registry.register(widget)
-        defer { registry.unregisterWidgets(ids: [widget.id]) }
 
         // Baseline: widget visible.
         registry.applyLayout([
@@ -125,10 +138,9 @@ struct WidgetRegistryTests {
     /// Mach / IOKit / NotificationCenter observers held by widgets double-register.
     @Test("applyLayout with no visibility change does not call start or stop")
     func applyLayoutNoChangeDoesNotToggle() {
-        let registry = WidgetRegistry.shared
-        let widget = FakeLifecycleWidget(id: "test-fake-stable-\(UUID().uuidString)")
+        let registry = WidgetRegistry(store: RecordingLayoutStore())
+        let widget = FakeLifecycleWidget(id: "test-fake-stable")
         registry.register(widget)
-        defer { registry.unregisterWidgets(ids: [widget.id]) }
 
         registry.applyLayout([
             WidgetLayoutEntry(id: widget.id, section: .left, sortIndex: 0, isVisible: true),
@@ -143,5 +155,17 @@ struct WidgetRegistryTests {
 
         #expect(widget.startCount == startsBefore)
         #expect(widget.stopCount == stopsBefore)
+    }
+
+    // MARK: - Persistence
+
+    @Test("applyLayout saves through the store the registry was created with")
+    func applyLayoutSavesToInjectedStore() {
+        let store = RecordingLayoutStore()
+        let registry = WidgetRegistry(store: store)
+
+        registry.applyLayout([])
+
+        #expect(store.saveCount == 1)
     }
 }
