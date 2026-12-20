@@ -62,3 +62,40 @@ enum CodeSigning {
         bytes.map { String(format: "%02x", $0) }.joined()
     }
 }
+
+// MARK: - OfficialPlugins
+
+/// Plugins published by this project. Their `plugin.dylib` is signed with one of
+/// `CodeSigning.trustedCertificateSHA1s`, with the plugin's manifest id as signing identifier.
+enum OfficialPlugins {
+    /// GitHub owner of the official plugin repositories. Compared case-insensitively, as GitHub does.
+    static let owner = "hytfjwr"
+    /// Every official plugin repository's name starts with this. Compared case-insensitively.
+    static let repoPrefix = "statusbar-plugin-"
+
+    /// Whether `record` is a plugin installed from an official repository. Decided by where the plugin
+    /// was installed from, never by its manifest, which the plugin writes itself. A local plugin (placed
+    /// in the plugins folder by hand, such as a `make dev` build) is never official, whatever it claims.
+    static func isOfficial(_ record: InstalledPluginRecord?) -> Bool {
+        guard let record, !record.isLocal,
+              let url = record.githubURL,
+              let repository = GitHubRepository(url: url)
+        else {
+            return false
+        }
+        return repository.owner.lowercased() == owner.lowercased()
+            && repository.repo.lowercased().hasPrefix(repoPrefix.lowercased())
+    }
+
+    /// The code requirement an official plugin's dylib must satisfy: signed by a trusted certificate,
+    /// with `identifier` (the manifest id) as signing identifier, so one official plugin's dylib cannot
+    /// pass as another's. `nil` when `identifier` has characters outside the manifest id's
+    /// `[A-Za-z0-9._-]`: those could end the quoted string, so no requirement is built from it.
+    static func signingRequirement(identifier: String) -> String? {
+        guard identifier.wholeMatch(of: /^[a-zA-Z0-9._-]+$/) != nil else {
+            return nil
+        }
+        let certificates = CodeSigning.leafCertificateRequirement(CodeSigning.trustedCertificateSHA1s)
+        return #"identifier "\#(identifier)" and (\#(certificates))"#
+    }
+}

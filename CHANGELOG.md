@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat: check the code signature of official plugins (`hytfjwr/statusbar-plugin-*`) before loading them. This release only warns when a signature cannot be verified; update your official plugins, since a future version will refuse them.
+
 ## [0.21.0] - 2026-12-20
 
 - fix: accept IPC connections only from the sbar bundled with StatusBar (#159)

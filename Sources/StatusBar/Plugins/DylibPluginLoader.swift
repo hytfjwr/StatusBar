@@ -49,6 +49,8 @@ enum PluginLoadError: Error, LocalizedError {
     case unsafeOwnership(path: String)
     /// An install or update of the plugin is not settled (`PluginTransactionError`).
     case updateNotSettled(String)
+    /// An official plugin whose code signature did not verify, under `PluginSignaturePolicy.reject`.
+    case untrustedSignature(id: String, reason: String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -89,6 +91,9 @@ enum PluginLoadError: Error, LocalizedError {
                 + " If you installed this plugin, run: chmod -R go-w on its folder, or reinstall it."
         case let .updateNotSettled(message):
             return message
+        case let .untrustedSignature(id, reason):
+            return "The code signature of the official plugin \(id) could not be verified (\(reason)),"
+                + " so it was not loaded. Update the plugin to its latest release."
         case let .duplicateBundle(id, bundle, recordedBundle):
             return "plugins/\(bundle).statusplugin holds \(id), which is installed as plugins/\(recordedBundle)"
                 + ".statusplugin, so only that copy is used. Remove one of them."
@@ -200,7 +205,21 @@ final class DylibPluginLoader {
     /// Results from the most recent loadAll call.
     private(set) var loadResults: [PluginLoadResult] = []
 
-    private init() {}
+    /// Official plugins loaded since the most recent loadAll call although their signature did not
+    /// verify (`PluginSignaturePolicy.warn`), in load order.
+    private(set) var signatureWarnings: [(id: String, failure: PluginSignatureFailure)] = []
+
+    private let signatureVerifier: any PluginSignatureVerifying
+    private let signaturePolicy: PluginSignaturePolicy
+
+    /// Tests pass their own verifier and policy; the app uses `shared`.
+    init(
+        signatureVerifier: any PluginSignatureVerifying = SecPluginSignatureVerifier(),
+        signaturePolicy: PluginSignaturePolicy = .officialPlugins
+    ) {
+        self.signatureVerifier = signatureVerifier
+        self.signaturePolicy = signaturePolicy
+    }
 
     /// The plugins directory: ~/.config/statusbar/plugins/
     private var pluginsDirectory: URL {
@@ -228,6 +247,7 @@ final class DylibPluginLoader {
     ) {
         let fm = FileManager.default
         loadResults = []
+        signatureWarnings = []
 
         guard fm.fileExists(atPath: dir.path) else {
             return
@@ -282,6 +302,12 @@ final class DylibPluginLoader {
         }
 
         loadResults = results
+        postLoadAllNotices(for: results)
+    }
+
+    /// Tell the user about plugins that `loadAll` refused for their permissions, and about official
+    /// plugins it loaded without a verified signature.
+    private func postLoadAllNotices(for results: [PluginLoadResult]) {
         let unsafe = results.compactMap { result -> String? in
             guard case let .unsafeOwnership(path) = result.error else {
                 return nil
@@ -294,6 +320,9 @@ final class DylibPluginLoader {
                 message: "These belong to another user or others can write to them: \(unsafe.joined(separator: ", "))."
                     + " If you installed them, run chmod -R go-w on their folders, or reinstall them."
             )
+        }
+        if let message = Self.signatureWarningMessage(ids: signatureWarnings.map(\.id)) {
+            Self.postDeferredToast(title: "Plugin signatures not verified", message: message)
         }
     }
 
@@ -342,7 +371,7 @@ final class DylibPluginLoader {
         do {
             let manifest: DylibPluginManifest
             do {
-                manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
+                manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry, store: store)
             } catch let PluginUpdateError.rolledBack(pluginID, reason) {
                 // An update left pending by the last run did not load; its previous version is
                 // back in place, so load that.
@@ -351,7 +380,7 @@ final class DylibPluginLoader {
                     title: "Plugin update undone",
                     message: "\(pluginID) did not load in its new version, so the previous one was restored. \(reason)"
                 )
-                manifest = try load(bundleURL: bundleURL, into: registry)
+                manifest = try load(bundleURL: bundleURL, into: registry, store: store)
             }
             syncStoreRecord(for: bundleName, manifest: manifest, store: store)
             return PluginLoadResult(manifest: manifest, error: nil)
@@ -511,28 +540,37 @@ final class DylibPluginLoader {
 
     /// Load a single plugin bundle and register its widgets. This never settles a pending update
     /// (see `loadSettlingUpdate`): a bundle whose install or update is mid-way, or could not be
-    /// undone, is refused.
+    /// undone, is refused. `store` says where the plugin was installed from, which decides
+    /// whether its signature is checked (`OfficialPlugins`).
     @discardableResult
-    func load(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+    func load(bundleURL: URL, into registry: WidgetRegistry, store: PluginStore = .shared) throws -> DylibPluginManifest {
         // Every load from the plugins directory, not only the startup scan: turning a plugin on
         // in Preferences loads it too.
         try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
         try PluginUpdateBackups.shared.checkLoadAllowed(bundleURL)
-        return try loadBundleContents(bundleURL: bundleURL, into: registry)
+        return try loadBundleContents(bundleURL: bundleURL, into: registry, store: store)
     }
 
     /// Load a bundle and settle its pending update, if any (`PluginUpdateBackups.settle`): an
     /// update whose metadata is committed is kept when it loads; when it fails, the previous
     /// version is put back on disk (it is not loaded here) and `PluginUpdateError` is thrown.
     @discardableResult
-    func loadSettlingUpdate(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+    func loadSettlingUpdate(
+        bundleURL: URL,
+        into registry: WidgetRegistry,
+        store: PluginStore = .shared
+    ) throws -> DylibPluginManifest {
         try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
         return try PluginUpdateBackups.shared.settle(bundleURL) {
-            try loadBundleContents(bundleURL: bundleURL, into: registry)
+            try loadBundleContents(bundleURL: bundleURL, into: registry, store: store)
         }
     }
 
-    private func loadBundleContents(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+    private func loadBundleContents(
+        bundleURL: URL,
+        into registry: WidgetRegistry,
+        store: PluginStore
+    ) throws -> DylibPluginManifest {
         try PluginBundleChecks.requireBundleFolder(bundleURL)
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
         let manifest = try readManifest(at: manifestURL, followLinks: false)
@@ -552,6 +590,7 @@ final class DylibPluginLoader {
         // proves nothing about who built the dylib. Downloads are checked against plugins-lock.yml.
         let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true)
         try PluginBundleChecks.checkOwnership(of: bundleURL, dylib: dylibURL)
+        try checkSignature(of: manifest, bundleURL: bundleURL, dylibURL: dylibURL, store: store)
 
         // dlopen
         guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -690,7 +729,12 @@ final class DylibPluginLoader {
 
     /// Unload an existing plugin and load the updated version from disk.
     @discardableResult
-    func reload(pluginID: String, bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
+    func reload(
+        pluginID: String,
+        bundleURL: URL,
+        into registry: WidgetRegistry,
+        store: PluginStore = .shared
+    ) throws -> DylibPluginManifest {
         // Remove widgets from registry (releases AnyStatusBarWidget closure captures)
         let oldWidgetIDs = Set(widgetIDs(for: pluginID))
         registry.unregisterWidgets(ids: oldWidgetIDs, preserveLayout: true)
@@ -699,7 +743,7 @@ final class DylibPluginLoader {
         // Tear down old plugin and dylib, then load the new version
         teardown(pluginID: pluginID)
         do {
-            let manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
+            let manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry, store: store)
             logger.info("Hot-reloaded plugin: \(manifest.name) v\(manifest.version)")
             return manifest
         } catch let PluginUpdateError.rolledBack(id, reason) {
@@ -707,7 +751,7 @@ final class DylibPluginLoader {
             // come back instead of waiting for a restart. `isLoaded` tells the caller whether
             // that worked.
             do {
-                try load(bundleURL: bundleURL, into: registry)
+                try load(bundleURL: bundleURL, into: registry, store: store)
                 logger.warning("Kept the previous version of \(pluginID) after the update failed to load")
             } catch {
                 logger.error("The previous version of \(pluginID) is back but did not load: \(error.localizedDescription)")
@@ -721,15 +765,21 @@ final class DylibPluginLoader {
     /// fail as a duplicate. Every install path goes through here so they report the same result.
     /// A plugin turned off in Preferences (`enabled` false) is not loaded: its code does not run
     /// until the user turns it on.
-    func activate(pluginID: String, bundleURL: URL, enabled: Bool, into registry: WidgetRegistry) -> PluginActivation {
+    func activate(
+        pluginID: String,
+        bundleURL: URL,
+        enabled: Bool,
+        into registry: WidgetRegistry,
+        store: PluginStore = .shared
+    ) -> PluginActivation {
         guard enabled else {
             return .disabled
         }
         do {
             let manifest = if isLoaded(pluginID) {
-                try reload(pluginID: pluginID, bundleURL: bundleURL, into: registry)
+                try reload(pluginID: pluginID, bundleURL: bundleURL, into: registry, store: store)
             } else {
-                try loadSettlingUpdate(bundleURL: bundleURL, into: registry)
+                try loadSettlingUpdate(bundleURL: bundleURL, into: registry, store: store)
             }
             startWidgets(of: pluginID, in: registry)
             return .loaded(manifest)
@@ -801,6 +851,55 @@ final class DylibPluginLoader {
         if manifest.name.wholeMatch(of: namePattern) == nil {
             throw PluginLoadError.invalidManifestField("name", manifest.name)
         }
+    }
+}
+
+// MARK: - Signature check
+
+extension DylibPluginLoader {
+    /// Check an official plugin's code signature before its dylib is loaded; other plugins pass
+    /// unchecked. Under `.warn` a failure is logged and kept for `loadAll`'s notification; under
+    /// `.reject` it throws `PluginLoadError.untrustedSignature`.
+    private func checkSignature(
+        of manifest: DylibPluginManifest,
+        bundleURL: URL,
+        dylibURL: URL,
+        store: PluginStore
+    ) throws {
+        // Official when the record of either the id or the folder says so: a bundle cannot leave
+        // the check by naming another plugin's id or by sitting in another folder.
+        let bundleName = bundleURL.deletingPathExtension().lastPathComponent
+        guard OfficialPlugins.isOfficial(store.record(forID: manifest.id))
+            || OfficialPlugins.isOfficial(store.record(forBundleName: bundleName))
+        else {
+            return
+        }
+        do {
+            try signatureVerifier.verify(dylibAt: dylibURL, identifier: manifest.id)
+        } catch {
+            switch signaturePolicy {
+            case .reject:
+                logger.error("Not loading official plugin \(manifest.id): signature not verified, \(error.reason)")
+                throw PluginLoadError.untrustedSignature(id: manifest.id, reason: error.reason)
+            case .warn:
+                logger.warning(
+                    "Signature of official plugin \(manifest.id) not verified, loading it anyway: \(error.reason)"
+                )
+                signatureWarnings.append((id: manifest.id, failure: error))
+            }
+        }
+    }
+
+    /// What to tell the user about official plugins that loaded without a verified signature, or
+    /// `nil` when there are none. Each id is named once.
+    static func signatureWarningMessage(ids: [String]) -> String? {
+        var seen: Set<String> = []
+        let unique = ids.filter { seen.insert($0).inserted }
+        guard !unique.isEmpty else {
+            return nil
+        }
+        return "The code signature of \(unique.joined(separator: ", ")) could not be verified."
+            + " Update these plugins to fix this: a future version of StatusBar will not load them otherwise."
     }
 }
 
