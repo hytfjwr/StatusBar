@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-20
+
+- fix: accept IPC connections only from the sbar bundled with StatusBar (#159)
+- feat: sign the app and sbar with the hardened runtime (#162)
+- fix: keep a plugin update undoable until the new version loads, across restarts (#174)
+- feat: ask for confirmation before installing a plugin or updating it to a new version (#173)
+- fix: pause plugin changes when plugins.yml or plugins-lock.yml cannot be read (#172)
+- fix: refuse a plugin download whose checksum differs from plugins-lock.yml (#171)
+- fix: explain GitHub's rate limit without suggesting an access token (#170)
+- fix: refuse to load or install plugins unless only the user can write to the plugins folder (#169)
+- fix: keep the installed plugin until its update is in place and loads (#176)
+- fix: name installed plugin folders after the plugin id and keep each id with its source (#167)
+- fix: load only plugin.dylib from a regular, link-free plugin bundle and share the checks with the installer (#175)
+- fix: check plugin downloads and archives before installing them (#165)
+- docs: document code signing, plugin trust and config.yml risks, add SECURITY.md (#163)
+- fix: write the relaunch log to the per-user temporary directory (#160)
+- ci: pin actions, drop setup-xcode and narrow workflow permissions (#164)
+- fix: run ps for the CPU and Memory popups without a shell (#161)
+- ci: expose signing secrets only to the certificate import step (#158)
+
 ## [0.20.4] - 2026-12-16
 
 - feat: sign releases with a stable self-signed certificate (#156)
