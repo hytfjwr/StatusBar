@@ -822,7 +822,7 @@ extension PluginsManager {
         }
         return DylibPluginLoader.shared.activate(
             pluginID: current.id, bundleURL: installer.bundleURL(forBundleName: current.bundleName),
-            enabled: current.enabled, into: .shared
+            enabled: current.enabled, into: .shared, store: pluginStore
         )
     }
 }

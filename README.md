@@ -123,11 +123,11 @@ What StatusBar checks today (v0.20.4):
 - Plugins are loaded only from a plugins folder that you own and no other user can write to, and each plugin's folder, `manifest.json` and `plugin.dylib` must be yours and not writable by others either. If the plugins folder was writable by others, StatusBar removes that access and loads nothing until you have checked the plugins in it and restarted. Only owner and permission bits are checked, not ACLs or the folders above it.
 - `plugins-lock.yml` records the SHA-256 of each downloaded zip. Every sync (frozen or not), `sbar plugins install` and the Preferences UI compare a download of a version the lockfile already records with that hash, before unpacking it, and refuse a different file. A version the lockfile has not seen yet is trusted on first use and its hash recorded. The `sha256` in a plugin's own `manifest.json` is not used for this: it ships in the same archive, so it says nothing about who made it.
 - Before a downloaded plugin is placed, StatusBar shows its id, repository, version and the start of its zip SHA-256, and asks you to confirm (Cancel is the default button; an alert left unanswered for two minutes counts as declined). It asks for every first install, every change from the installed version (even to a version the lockfile records), and a download for a lockfile entry that has no checksum yet. It does not ask when the lockfile already records this plugin, version and checksum and the installed version stays the same, such as restoring a deleted plugin folder or restoring `plugins.yml` and `plugins-lock.yml` onto a new machine.
-- Plugins are not signature-checked: an unsigned plugin installs like any other.
+- Plugins are not signature-checked: an unsigned plugin installs like any other. The exception is official plugins (installed from `hytfjwr/statusbar-plugin-*`): before loading one, StatusBar checks that its `plugin.dylib` is signed with the StatusBar certificate under the plugin's id, and for now only warns (and loads it) when it is not; update the plugin to fix that.
 
 Planned, not yet released:
 
-- Official plugins (the ones listed below) verified by code signature.
+- Official plugins whose code signature cannot be verified are refused instead of loaded with a warning.
 
 ### Official Plugins
 
