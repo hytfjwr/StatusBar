@@ -317,6 +317,7 @@ final class StatusBarController {
     private func showBarWindow(_ window: BarWindow) {
         window.orderFrontRegardless()
         window.alphaValue = isBarHidden ? 0 : 1
+        window.ignoresMouseEvents = isBarHidden
     }
 
     private func fadeBarWindows(hide: Bool) {
@@ -325,6 +326,8 @@ final class StatusBarController {
             context.duration = duration
             for window in barWindows {
                 window.animator().alphaValue = hide ? 0 : 1
+                // A hidden bar must let clicks through to the menu bar it uncovers
+                window.ignoresMouseEvents = hide
             }
         }
     }
