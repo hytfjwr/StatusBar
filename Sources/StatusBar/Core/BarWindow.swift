@@ -30,8 +30,7 @@ final class BarWindow: NSPanel {
             defer: false
         )
 
-        // Notification Center = 21, Dock = 20; stay below notifications
-        level = NSWindow.Level(rawValue: 20)
+        level = Self.level(for: screen)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         isMovable = false
         isMovableByWindowBackground = false
@@ -56,6 +55,14 @@ final class BarWindow: NSPanel {
 
         // Soft shadow
         GlassEffect.applyShadow(to: self)
+    }
+
+    /// On a display with a notch, macOS keeps an invisible MenuBarAgent window at `.statusBar`
+    /// over the menu bar strip even while the menu bar is hidden. A click on the bar inside that
+    /// strip lands on it and reveals the menu bar instead of reaching the widget, so the bar sits
+    /// above it there. Elsewhere it stays at Dock level, below notification banners.
+    private static func level(for screen: NSScreen) -> NSWindow.Level {
+        screen.safeAreaInsets.top > 0 ? .statusBar + 1 : .dock
     }
 
     func setContent(_ view: some View) {
