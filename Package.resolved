@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/hytfjwr/StatusBarKit",
       "state" : {
-        "revision" : "6849844d54e84fc6475b64cb3374054c32967857",
-        "version" : "1.10.3"
+        "revision" : "44420e99f926f49acce5b77abe7e735b5caed79a",
+        "version" : "1.10.4"
       }
     },
     {
