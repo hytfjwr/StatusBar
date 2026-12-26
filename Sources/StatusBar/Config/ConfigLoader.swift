@@ -32,17 +32,11 @@ final class ConfigLoader {
         fileURL
     }
 
-    private var fsSource: DispatchSourceFileSystemObject?
     private var writeTask: Task<Void, Never>?
 
-    /// Timestamp of our last write; FS events within the grace period are ignored.
-    private var lastWriteTime: Date?
-
-    /// Grace period after a write during which FS events are ignored.
-    private let writeGracePeriod: TimeInterval = 0.5
-
-    /// Last known modification date of config.yml, used to skip redundant reloads.
-    private var lastKnownConfigModDate: Date?
+    private lazy var watcher = FileChangeWatcher(fileURL: fileURL) { [weak self] in
+        self?.handleFileChange()
+    }
 
     /// Guards against write-back during apply (hot-reload or bootstrap).
     private var isApplying = false
@@ -55,8 +49,6 @@ final class ConfigLoader {
     var hasScheduledWrite: Bool {
         writeTask != nil
     }
-
-    private var fsDebounceTask: Task<Void, Never>?
 
     /// True when bootstrap created a fresh config (no existing file).
     private(set) var isFirstLaunch = false
@@ -111,27 +103,19 @@ final class ConfigLoader {
 
     /// Call once from `AppDelegate`, before `Theme.configure`.
     func bootstrap() {
-        let fm = FileManager.default
+        watcher.markCurrentVersionSeen()
         let outcome = Self.performBootstrapLoad(fileURL: fileURL)
         isBootstrapped = true
 
         switch outcome {
         case let .loaded(config):
             currentConfig = config
-            // Record initial modification date so the FS watcher can skip
-            // events where config.yml hasn't actually changed.
-            // swiftformat:disable:next redundantSelf
-            if let attrs = try? fm.attributesOfItem(atPath: self.fileURL.path),
-               let modDate = attrs[.modificationDate] as? Date
-            {
-                lastKnownConfigModDate = modDate
-            }
             // swiftformat:disable:next redundantSelf
             logger.info("Loaded config from \(self.fileURL.path)")
         case let .firstLaunch(config):
             isFirstLaunch = true
             currentConfig = config
-            lastWriteTime = Date()
+            watcher.markCurrentVersionSeen()
             // swiftformat:disable:next redundantSelf
             logger.info("Generated default config at \(self.fileURL.path)")
         case let .parseFailed(error):
@@ -156,8 +140,10 @@ final class ConfigLoader {
             self?.scheduleWrite()
         }
 
-        applyToLiveModels()
-        startWatching()
+        withoutWriteBack {
+            applyToLiveModels()
+        }
+        watcher.start()
     }
 
     // MARK: - YAML I/O
@@ -198,10 +184,14 @@ final class ConfigLoader {
 
     // MARK: - Apply config to live models
 
-    private func applyToLiveModels() {
+    /// Run `body` with `scheduleWrite()` disabled, so that applying a config does not save it back.
+    private func withoutWriteBack(_ body: () -> Void) {
         isApplying = true
         defer { isApplying = false }
+        body()
+    }
 
+    private func applyToLiveModels() {
         let prefs = PreferencesModel.shared
         prefs.applyBatch {
             currentConfig.global.apply(to: prefs)
@@ -247,10 +237,9 @@ final class ConfigLoader {
     }
 
     private func writeCurrentStateToDisk() {
-        lastWriteTime = Date()
-
         do {
             try Self.writeConfig(currentConfig, to: fileURL)
+            watcher.markCurrentVersionSeen()
         } catch {
             logger.error("Failed to write config: \(error.localizedDescription)")
         }
@@ -279,70 +268,11 @@ final class ConfigLoader {
         }
     }
 
-    // MARK: - FSEvents File Watching
+    // MARK: - Hot Reload
 
-    private func startWatching() {
-        let dirPath = fileURL.deletingLastPathComponent().path
-        let fd = open(dirPath, O_EVTONLY)
-        guard fd >= 0 else {
-            logger.warning("Failed to open config directory for watching")
-            return
-        }
-
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: .write,
-            queue: .main
-        )
-
-        source.setEventHandler { [weak self] in
-            Task { @MainActor in
-                self?.scheduleFileSystemEvent()
-            }
-        }
-
-        source.setCancelHandler {
-            close(fd)
-        }
-
-        source.resume()
-        fsSource = source
-        logger.info("Watching config directory for changes")
-    }
-
-    private func scheduleFileSystemEvent() {
-        fsDebounceTask?.cancel()
-        fsDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else {
-                return
-            }
-            self?.handleFileSystemEvent()
-        }
-    }
-
-    private func handleFileSystemEvent() {
-        // Ignore FS events that arrive shortly after our own writes
-        if let lastWrite = lastWriteTime,
-           Date().timeIntervalSince(lastWrite) < writeGracePeriod
-        {
-            return
-        }
-
-        // Check if config.yml itself actually changed (ignore temp/plugin file changes)
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-              let modDate = attrs[.modificationDate] as? Date
-        else {
-            return
-        }
-        if let lastMod = lastKnownConfigModDate, modDate <= lastMod {
-            return // config.yml unchanged
-        }
-
+    private func handleFileChange() {
         do {
             let newConfig = try loadConfigFromDisk()
-            lastKnownConfigModDate = modDate
             applyNewConfig(newConfig)
             logger.info("Config hot-reloaded")
         } catch let error as NSError where error.domain == NSCocoaErrorDomain
@@ -363,14 +293,9 @@ final class ConfigLoader {
 
     /// Reload configuration from disk.
     func reloadFromDisk() {
-        let fm = FileManager.default
+        watcher.markCurrentVersionSeen()
         do {
             let newConfig = try loadConfigFromDisk()
-            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-               let modDate = attrs[.modificationDate] as? Date
-            {
-                lastKnownConfigModDate = modDate
-            }
             applyNewConfig(newConfig)
             logger.info("Config reloaded via IPC")
         } catch let error as NSError where error.domain == NSCocoaErrorDomain
@@ -391,12 +316,15 @@ final class ConfigLoader {
     /// Shared logic for applying a newly loaded config.
     private func applyNewConfig(_ newConfig: StatusBarConfig) {
         currentConfig = newConfig
-        CustomWidgetCoordinator.shared.sync(with: newConfig.customWidgets, registry: WidgetRegistry.shared)
-        applyToLiveModels()
+        // Writing back here could replace a file that is still being written in place.
+        withoutWriteBack {
+            CustomWidgetCoordinator.shared.sync(with: newConfig.customWidgets, registry: WidgetRegistry.shared)
+            applyToLiveModels()
 
-        if !newConfig.widgets.isEmpty {
-            let entries = newConfig.widgets.map(\.asEntry)
-            WidgetRegistry.shared.applyLayout(entries)
+            if !newConfig.widgets.isEmpty {
+                let entries = newConfig.widgets.map(\.asEntry)
+                WidgetRegistry.shared.applyLayout(entries)
+            }
         }
 
         EventBus.shared.emit(.configReloaded())
@@ -409,10 +337,7 @@ final class ConfigLoader {
     // MARK: - Teardown
 
     func teardown() {
-        fsSource?.cancel()
-        fsSource = nil
-        fsDebounceTask?.cancel()
-        fsDebounceTask = nil
+        watcher.stop()
         writeTask?.cancel()
         writeTask = nil
     }
