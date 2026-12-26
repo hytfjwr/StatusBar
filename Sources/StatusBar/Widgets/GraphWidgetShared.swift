@@ -1,3 +1,4 @@
+import StatusBarKit
 import SwiftUI
 
 // MARK: - GraphDisplayMode
@@ -75,6 +76,24 @@ extension [ThresholdEntry] {
     /// Returns `fallback` when no threshold matches or the list is empty.
     func resolveColor(for value: Double, fallback: Color) -> Color {
         last(where: { $0.above <= value })?.color ?? fallback
+    }
+}
+
+// MARK: - Graph Data Points
+
+extension GraphDataBuffer {
+    /// Limits for `graphs.dataPoints`, which config.yml and `sbar set` accept unchecked.
+    /// A line needs two points, and the buffer traps on a capacity below 1 or too large to allocate.
+    static let dataPointsRange = 2 ... 1_000
+
+    /// Creates a buffer for the `graphs.dataPoints` setting that starts with the newest of `history`.
+    convenience init(dataPoints: Int, history: [Double] = []) {
+        let range = Self.dataPointsRange
+        let capacity = min(max(dataPoints, range.lowerBound), range.upperBound)
+        self.init(capacity: capacity)
+        for value in history.suffix(capacity) {
+            push(value)
+        }
     }
 }
 

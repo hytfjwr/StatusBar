@@ -206,7 +206,7 @@ Plugin state is split across `plugins.yml` (declarative manifest) and `plugins-l
 |-----|------|---------|-------------|
 | `width` | number | 30 | Graph width in pixels |
 | `height` | number | 14 | Graph height in pixels |
-| `dataPoints` | integer | 50 | Number of data points to display |
+| `dataPoints` | integer | 50 | Number of data points to display (values outside 2–1000 are limited to that range) |
 | `cpuColor` | hex color | `#007AFF` | CPU graph color |
 | `memoryColor` | hex color | `#34C759` | Memory graph color |
 
