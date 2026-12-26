@@ -275,8 +275,10 @@ struct IPCPeerVerifierTests {
         #expect(getsockopt(server, SOL_SOCKET, SO_NOSIGPIPE, &value, &length) == 0)
         #expect(value != 0)
 
-        // Without SO_NOSIGPIPE this write would kill the test process.
         close(client)
+        expectPeerClosed(fd: server)
+
+        // Without SO_NOSIGPIPE this write would kill the test process.
         var byte: UInt8 = 0
         let written = write(server, &byte, 1)
         let error = errno
@@ -311,8 +313,15 @@ struct IPCPeerVerifierTests {
         let response = try #require(try IPCFraming.readFrame(fd: client, as: IPCResponse.self))
         #expect(response.requestID.isEmpty)
         #expect(response.result == .failure(.internalError(rejection.clientMessage)))
+        expectPeerClosed(fd: client)
+    }
+
+    /// Waits for the end of the stream on `fd`. Closing the other side is not enough for that: a child
+    /// process that another test is spawning holds a copy of the socket until its exec, and while it does,
+    /// the socket still counts as open and accepts writes.
+    private func expectPeerClosed(fd: Int32) {
         var byte: UInt8 = 0
-        #expect(read(client, &byte, 1) == 0)
+        #expect(read(fd, &byte, 1) == 0)
     }
 
     /// The signing identifier, cdhash and flags of this test process's executable, as signed on disk.
@@ -329,14 +338,17 @@ struct IPCPeerVerifierTests {
         return (identifier, cdhash, SecCodeSignatureFlags(rawValue: flags))
     }
 
-    /// A connected pair of Unix stream sockets: (server side, client side). The client side times out
-    /// reads after a minute so a broken server fails the test instead of hanging it. On a busy Mac an
-    /// answer that needs the main actor can take several seconds, because other tests run there too.
+    /// A connected pair of Unix stream sockets: (server side, client side). Both sides time out reads
+    /// after a minute so a broken peer fails the test instead of hanging it; `handleClient` sets its own
+    /// timeout on the server side. On a busy Mac an answer that needs the main actor can take several
+    /// seconds, because other tests run there too.
     private func connectedPair() throws -> (Int32, Int32) {
         var fds: [Int32] = [0, 0]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
         var timeout = timeval(tv_sec: 60, tv_usec: 0)
-        setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        for fd in fds {
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        }
         return (fds[0], fds[1])
     }
 }
