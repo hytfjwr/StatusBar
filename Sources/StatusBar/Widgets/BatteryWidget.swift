@@ -105,11 +105,9 @@ final class BatteryWidget: StatusBarWidget, EventEmitting {
                 return
             }
             let wasCharging = isCharging
-            withAnimation(.numericTransition) {
-                self.percentage = pct
-                self.isCharging = charging
-                self.hasBattery = battery
-            }
+            percentage = pct
+            isCharging = charging
+            hasBattery = battery
             emitRaw(.batteryChanged(percent: pct, charging: charging, hasBattery: battery))
             if charging != wasCharging {
                 emit(.batteryChargingChanged(charging: charging))
@@ -182,7 +180,6 @@ final class BatteryWidget: StatusBarWidget, EventEmitting {
                     Text("\(percentage)%")
                         .font(Theme.labelFont)
                         .foregroundStyle(.primary)
-                        .contentTransition(.numericText())
                 }
             }
             .padding(.horizontal, 4)
