@@ -185,9 +185,7 @@ final class CPUGraphWidget: StatusBarWidget, EventEmitting {
     private func update() {
         let usage = service.cpuUsage()
         buffer.push(usage)
-        withAnimation(.numericTransition) {
-            graphValues = buffer.values()
-        }
+        graphValues = buffer.values()
         emitRaw(.cpuUpdated(percent: Int(usage * 100)))
         if popupPanel?.isVisible == true {
             refreshPopupData()
@@ -218,7 +216,6 @@ final class CPUGraphWidget: StatusBarWidget, EventEmitting {
                     .font(Theme.monoFont)
                     .foregroundStyle(activeColor)
                     .frame(minWidth: 32, alignment: .trailing)
-                    .contentTransition(.numericText())
             }
         }
         .onTapGesture { [weak self] in
