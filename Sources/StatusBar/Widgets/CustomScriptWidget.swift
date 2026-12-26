@@ -83,9 +83,7 @@ final class CustomScriptWidget: StatusBarWidget {
                 logger.warning("customWidgets '\(self.config.id)' script '\(prefix)' failed: \(detail)")
                 return
             }
-            withAnimation(.numericTransition) {
-                self.output = Self.parseOutput(result.stdout)
-            }
+            self.output = Self.parseOutput(result.stdout)
         }
     }
 
@@ -151,7 +149,6 @@ final class CustomScriptWidget: StatusBarWidget {
                 Text(text)
                     .font(Theme.labelFont)
                     .foregroundStyle(output?.colorHex.map { Color(hex: $0) } ?? .primary)
-                    .contentTransition(.numericText())
             }
         }
         .padding(.horizontal, 4)
