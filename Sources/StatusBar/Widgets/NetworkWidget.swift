@@ -71,6 +71,7 @@ final class NetworkWidget: StatusBarWidget, EventEmitting {
 
     private var timer: AnyCancellable?
     private let service = NetworkService()
+    private static let speedWidth: CGFloat = 58
     private var uploadSpeed = "0 kB/s"
     private var downloadSpeed = "0 kB/s"
     private var isRunning = false
@@ -135,35 +136,26 @@ final class NetworkWidget: StatusBarWidget, EventEmitting {
 
     func body() -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 2) {
-                Image(systemName: "arrow.up")
-                    .font(Theme.smallFont)
-                    .foregroundStyle(.tertiary)
-                Text(uploadSpeed)
-                    .font(Theme.smallFont)
-                    .monospacedDigit()
-                    .frame(width: 58, alignment: .trailing)
-                    .foregroundStyle(.secondary)
+            ForEach(["arrow.up", "arrow.down"], id: \.self) { arrow in
+                HStack(spacing: 2) {
+                    Image(systemName: arrow)
+                        .foregroundStyle(.tertiary)
+                    Text(" ")
+                        .frame(width: Self.speedWidth)
+                }
             }
-            HStack(spacing: 2) {
-                Image(systemName: "arrow.down")
-                    .font(Theme.smallFont)
-                    .foregroundStyle(.tertiary)
-                Text(downloadSpeed)
-                    .font(Theme.smallFont)
-                    .monospacedDigit()
-                    .frame(width: 58, alignment: .trailing)
-                    .foregroundStyle(.secondary)
-            }
+        }
+        .font(Theme.smallFont)
+        .accessibilityHidden(true)
+        .overlay(alignment: .trailing) {
+            NetworkSpeedText { [self] in (uploadSpeed, downloadSpeed) }
+                .frame(width: Self.speedWidth)
         }
         .padding(.horizontal, 4)
         .contentShape(Rectangle())
         .onTapGesture { [weak self] in
             self?.togglePopup()
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Network")
-        .accessibilityValue("Upload \(uploadSpeed) Download \(downloadSpeed)")
     }
 
     // MARK: - Popup
