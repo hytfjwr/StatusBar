@@ -100,6 +100,7 @@ extension GraphDataBuffer {
 // MARK: - Numeric Animation
 
 extension Animation {
-    /// Standard animation for numeric text transitions across all widgets.
+    /// Rolls the digits of the volume and brightness, which mostly change when the user adjusts them.
+    /// It redraws the bar on every frame for about a second, so values that change by themselves must not use it.
     static let numericTransition: Animation = .spring(duration: 0.35, bounce: 0.0)
 }

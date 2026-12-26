@@ -192,11 +192,9 @@ final class DateWidget: StatusBarWidget, EventEmitting {
         let t = NextEventTracker()
         t.onUpdate = { [weak self] event, interval, upcomingEvents in
             let changed = self?.nextEvent?.id != event?.id
-            withAnimation(.numericTransition) {
-                self?.nextEvent = event
-                self?.timeUntilStart = interval
-                self?.isLoadingEvents = false
-            }
+            self?.nextEvent = event
+            self?.timeUntilStart = interval
+            self?.isLoadingEvents = false
             if changed, let self {
                 refreshPopupIfOpen()
                 emit(.calendarNextEventChanged(
@@ -350,7 +348,6 @@ final class DateWidget: StatusBarWidget, EventEmitting {
                 Text(label)
                     .font(Theme.smallFont)
                     .foregroundStyle(interval <= 300 ? Theme.red : Theme.accentBlue)
-                    .contentTransition(.numericText())
 
                 if let url = event.url {
                     Image(systemName: "arrow.up.right.circle.fill")

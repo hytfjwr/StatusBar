@@ -65,9 +65,7 @@ final class DiskUsageWidget: StatusBarWidget, EventEmitting {
                 guard let self else {
                     return
                 }
-                withAnimation(.numericTransition) {
-                    self.snapshot = snap
-                }
+                snapshot = snap
                 emitRaw(.diskUpdated(
                     usedPercent: snap.usedPercent,
                     usedBytes: snap.usedBytes,
@@ -115,7 +113,6 @@ final class DiskUsageWidget: StatusBarWidget, EventEmitting {
             Text("\(snapshot?.usedPercent ?? 0)%")
                 .font(Theme.labelFont)
                 .foregroundStyle(.primary)
-                .contentTransition(.numericText())
         }
         .padding(.horizontal, 4)
         .accessibilityElement(children: .combine)
