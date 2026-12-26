@@ -7,8 +7,8 @@ final class StatusBarController {
     private var barWindows: [BarWindow] = []
     private let registry = WidgetRegistry.shared
     private var screenObserver: NSObjectProtocol?
+    private var topEdgeWindows: [TopEdgeWindow] = []
     private var mouseMonitor: Any?
-    private var dwellTimer: Timer?
     private var isBarHidden = false
     private var rebuildTask: Task<Void, Never>?
     private var spaceObserver: NSObjectProtocol?
@@ -75,6 +75,7 @@ final class StatusBarController {
 
     private func handleScreenChange() {
         createBarWindows()
+        applyAutoHideState()
     }
 
     private func setupToastManager() {
@@ -151,71 +152,63 @@ final class StatusBarController {
     }
 
     private func applyAutoHideState() {
-        let enabled = PreferencesModel.shared.autoHideEnabled
-        if enabled, mouseMonitor == nil {
-            installMouseMonitor()
-        } else if !enabled {
-            removeMouseMonitor()
-            // Restore bar if it was hidden
-            if isBarHidden {
-                isBarHidden = false
-                fadeBarWindows(hide: false)
+        removeTopEdgeWindows()
+        if PreferencesModel.shared.autoHideEnabled {
+            topEdgeWindows = NSScreen.screens.map { screen in
+                TopEdgeWindow(screenFrame: screen.frame) { [weak self] in
+                    self?.hideBar()
+                }
             }
+            topEdgeWindows.forEach { $0.orderFrontRegardless() }
+        } else if isBarHidden {
+            showBar()
         }
     }
 
-    private func installMouseMonitor() {
-        removeMouseMonitor()
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleMouseMove()
-            }
-        }
-    }
-
-    private func removeMouseMonitor() {
-        if let monitor = mouseMonitor {
-            NSEvent.removeMonitor(monitor)
-            mouseMonitor = nil
-        }
-        dwellTimer?.invalidate()
-        dwellTimer = nil
+    private func removeTopEdgeWindows() {
+        topEdgeWindows.forEach { $0.orderOut(nil) }
+        topEdgeWindows.removeAll()
     }
 
     // MARK: - Menu Bar Auto-Hide Detection
 
-    private func handleMouseMove() {
+    private func hideBar() {
+        guard !isBarHidden else {
+            return
+        }
+        isBarHidden = true
+        fadeBarWindows(hide: true)
+        // This wakes the app for every mouse move on the Mac, so it runs only while the bar is hidden
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.showBarIfPointerIsBelow()
+            }
+        }
+    }
+
+    private func showBarIfPointerIsBelow() {
         let mouseLocation = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: {
             $0.frame.insetBy(dx: -1, dy: -1).contains(mouseLocation)
         }) else {
             return
         }
-        let mouseY = mouseLocation.y
-        let screenTop = screen.frame.maxY
-        let distanceFromTop = screenTop - mouseY
+        let barBottom = screen.frame.maxY - Theme.barHeight - Theme.barYOffset
+        if mouseLocation.y < barBottom {
+            showBar()
+        }
+    }
 
-        if distanceFromTop <= 2 {
-            // Cursor at the very top edge — start dwell timer to hide
-            if !isBarHidden, dwellTimer == nil {
-                let dwellTime = PreferencesModel.shared.autoHideDwellTime
-                dwellTimer = Timer.scheduledTimer(withTimeInterval: dwellTime, repeats: false) { [weak self] _ in
-                    Task { @MainActor in
-                        self?.isBarHidden = true
-                        self?.fadeBarWindows(hide: true)
-                    }
-                }
-            }
-        } else {
-            let barBottom = screenTop - Theme.barHeight - Theme.barYOffset
-            if isBarHidden, mouseY < barBottom {
-                // Cursor moved below bar area — show bar
-                isBarHidden = false
-                fadeBarWindows(hide: false)
-            }
-            // Cancel any pending hide timer
-            dwellTimer?.invalidate()
-            dwellTimer = nil
+    private func showBar() {
+        isBarHidden = false
+        fadeBarWindows(hide: false)
+        removeMouseMonitor()
+    }
+
+    private func removeMouseMonitor() {
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
         }
     }
 
@@ -339,12 +332,8 @@ final class StatusBarController {
             NotificationCenter.default.removeObserver(observer)
             screenObserver = nil
         }
-        if let monitor = mouseMonitor {
-            NSEvent.removeMonitor(monitor)
-            mouseMonitor = nil
-        }
-        dwellTimer?.invalidate()
-        dwellTimer = nil
+        removeMouseMonitor()
+        removeTopEdgeWindows()
         removeFullscreenObservers()
         fullscreenHiddenIndices.removeAll()
         ToastManager.shared.dismissAll()
