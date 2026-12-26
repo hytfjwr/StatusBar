@@ -125,10 +125,8 @@ final class NetworkWidget: StatusBarWidget, EventEmitting {
     private func update() {
         let speed = service.poll()
         latestSnapshot = speed
-        withAnimation(.numericTransition) {
-            uploadSpeed = speed.uploadFormatted
-            downloadSpeed = speed.downloadFormatted
-        }
+        uploadSpeed = speed.uploadFormatted
+        downloadSpeed = speed.downloadFormatted
         emitRaw(.networkUpdated(downloadBytesPerSec: speed.download, uploadBytesPerSec: speed.upload))
         if popupPanel?.isVisible == true {
             refreshPopup()
@@ -146,7 +144,6 @@ final class NetworkWidget: StatusBarWidget, EventEmitting {
                     .monospacedDigit()
                     .frame(width: 58, alignment: .trailing)
                     .foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
             }
             HStack(spacing: 2) {
                 Image(systemName: "arrow.down")
@@ -157,7 +154,6 @@ final class NetworkWidget: StatusBarWidget, EventEmitting {
                     .monospacedDigit()
                     .frame(width: 58, alignment: .trailing)
                     .foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
             }
         }
         .padding(.horizontal, 4)
