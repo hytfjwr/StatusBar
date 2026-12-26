@@ -18,8 +18,8 @@ final class TopEdgeWindow: NSPanel {
             backing: .buffered,
             defer: false
         )
-        // Above the menu bar and the window that covers it on a display with a notch
-        level = .statusBar + 1
+        // Above the bar and other windows at the top edge, which would block the tracking
+        level = .popUpMenu
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         hidesOnDeactivate = false
         backgroundColor = .clear
