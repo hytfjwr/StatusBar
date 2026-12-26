@@ -330,11 +330,12 @@ struct IPCPeerVerifierTests {
     }
 
     /// A connected pair of Unix stream sockets: (server side, client side). The client side times out
-    /// reads after 5 seconds so a broken server fails the test instead of hanging it.
+    /// reads after a minute so a broken server fails the test instead of hanging it. On a busy Mac an
+    /// answer that needs the main actor can take several seconds, because other tests run there too.
     private func connectedPair() throws -> (Int32, Int32) {
         var fds: [Int32] = [0, 0]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: 60, tv_usec: 0)
         setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         return (fds[0], fds[1])
     }
