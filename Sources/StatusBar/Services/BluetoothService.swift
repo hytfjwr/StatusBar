@@ -227,15 +227,22 @@ final class BluetoothService: NSObject, @unchecked Sendable, CBCentralManagerDel
         return result
     }
 
-    // MARK: - AirPods-style Battery (IORegistry recursive scan)
+    // MARK: - AirPods-style Battery (IORegistry)
 
-    /// Walk the entire IORegistry looking for services exposing AirPods-style
-    /// `BatteryPercentLeft/Right/Case` keys. Keyed by the service's `DeviceAddress`.
+    /// Find the services exposing AirPods-style `BatteryPercentLeft/Right/Case` keys.
+    /// Keyed by the service's `DeviceAddress`.
     private func queryDetailedBatteriesFromIORegistry() -> [String: DetailedBattery] {
         var result: [String: DetailedBattery] = [:]
+        let batteryKeys = [
+            "BatteryPercentLeft",
+            "BatteryPercentRight",
+            "BatteryPercentCase",
+            "BatteryPercentCombined",
+            "BatteryPercent",
+        ]
+        let matching = [kIOPropertyExistsMatchKey: batteryKeys] as CFDictionary
         var iterator: io_iterator_t = 0
-        let options = IOOptionBits(kIORegistryIterateRecursively)
-        guard IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, options, &iterator) == KERN_SUCCESS else {
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
             return result
         }
         defer { IOObjectRelease(iterator) }
@@ -299,9 +306,6 @@ final class BluetoothService: NSObject, @unchecked Sendable, CBCentralManagerDel
     }
 
     private func performCacheRefresh() async {
-        // IORegistry walk is a full-tree recursive enumeration — run it here on
-        // the background queue alongside `system_profiler` so neither touches
-        // the main thread during `poll()`.
         let fromIOReg = queryDetailedBatteriesFromIORegistry()
         let fromSP = await Self.fetchSystemProfilerBatteries()
 
