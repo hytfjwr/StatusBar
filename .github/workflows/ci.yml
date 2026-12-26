@@ -12,8 +12,10 @@ permissions:
   contents: read
 
 jobs:
+  # Runs on Linux so that it does not wait for a macOS runner. Pinned to 24.04, whose image
+  # ships Swift and the libxml2.so.2 that the SwiftLint binary links against.
   lint-and-format:
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     env:
       SWIFTFORMAT_VERSION: '0.64.8'
       SWIFTFORMAT_SHA256: f1facdc9efbeb9cad2af7e91836178ca9854f909e86347385b263cd85ab44c3b
@@ -31,7 +33,9 @@ jobs:
           curl -fsSL --retry 3 -o "$zip" "https://github.com/nicklockwood/SwiftFormat/releases/download/$SWIFTFORMAT_VERSION/swiftformat.artifactbundle.zip"
           echo "$SWIFTFORMAT_SHA256  $zip" | shasum -a 256 -c -
           unzip -q "$zip" -d "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/swiftformat.artifactbundle/swiftformat-$SWIFTFORMAT_VERSION-macos/bin" >> "$GITHUB_PATH"
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/swiftformat.artifactbundle/swiftformat-$SWIFTFORMAT_VERSION-linux-gnu/bin/swiftformat_linux" "$RUNNER_TEMP/bin/swiftformat"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: SwiftFormat check
         run: |
