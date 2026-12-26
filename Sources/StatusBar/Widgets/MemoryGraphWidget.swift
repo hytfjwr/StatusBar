@@ -110,9 +110,9 @@ final class MemoryGraphWidget: StatusBarWidget, EventEmitting {
     }
 
     private var timer: AnyCancellable?
-    private let buffer = GraphDataBuffer(capacity: 50)
+    private var buffer = GraphDataBuffer(dataPoints: PreferencesModel.shared.graphDataPoints)
     private let service = SystemMonitorService.shared
-    private var graphValues: [Double] = []
+    private(set) var graphValues: [Double] = []
     private var isRunning = false
 
     private var popupPanel: PopupPanel?
@@ -123,7 +123,9 @@ final class MemoryGraphWidget: StatusBarWidget, EventEmitting {
 
     func start() {
         isRunning = true
+        applyDataPoints()
         restartTimer()
+        observeDataPoints()
         observeTimerSettings()
         observeRenderSettings()
     }
@@ -154,6 +156,26 @@ final class MemoryGraphWidget: StatusBarWidget, EventEmitting {
             .sink { [weak self] _ in self?.update() }
     }
 
+    /// Resizes the graph to the current setting, keeping the newest points that fit.
+    private func applyDataPoints() {
+        buffer = GraphDataBuffer(dataPoints: PreferencesModel.shared.graphDataPoints, history: graphValues)
+        graphValues = buffer.values()
+    }
+
+    private func observeDataPoints() {
+        withObservationTracking {
+            _ = PreferencesModel.shared.graphDataPoints
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isRunning else {
+                    return
+                }
+                self.applyDataPoints()
+                self.observeDataPoints()
+            }
+        }
+    }
+
     private func observeTimerSettings() {
         withObservationTracking {
             _ = MemoryGraphSettings.shared.updateInterval
@@ -182,7 +204,7 @@ final class MemoryGraphWidget: StatusBarWidget, EventEmitting {
         }
     }
 
-    private func update() {
+    func update() {
         let usage = service.memoryUsage()
         buffer.push(usage)
         withAnimation(.numericTransition) {
