@@ -149,8 +149,11 @@ final class PluginsManifestStore {
     /// small enough to reject billion-laughs attacks.
     private static let maxFileSize: UInt64 = 262_144 // 256 KB
 
-    private var fsSource: DispatchSourceFileSystemObject?
-    private var fsDebounceTask: Task<Void, Never>?
+    @ObservationIgnored
+    private lazy var watcher = FileChangeWatcher(fileURL: manifestURL) { [weak self] in
+        self?.checkManifestChanged()
+    }
+
     /// plugins.yml as last read or written by the app. The watcher reports an edit only when the
     /// file differs from this, so the app's own writes are ignored however long they take, and an
     /// edit made right after one of them is still noticed.
@@ -211,6 +214,9 @@ final class PluginsManifestStore {
     /// `manifestLoadError` / `lockLoadError`: syncing against an empty stand-in manifest would
     /// uninstall every plugin, and against an empty lock would drop every checksum pin.
     func load() {
+        // A file that fails to load leaves no revision to compare with. Without this, the watcher's
+        // first check would report it as edited.
+        watcher.markCurrentVersionSeen()
         do {
             try adopt(loadManifestFromDisk())
             manifestLoadError = nil
@@ -450,51 +456,13 @@ final class PluginsManifestStore {
 
     // MARK: - File watching
 
-    /// Start watching the config directory for external edits to plugins.yml.
+    /// Start watching plugins.yml for external edits.
     func startWatching() {
-        guard fsSource == nil else {
-            return
-        }
-        let dirPath = manifestURL.deletingLastPathComponent().path
-        let fd = open(dirPath, O_EVTONLY)
-        guard fd >= 0 else {
-            logger.warning("Failed to open plugins config directory for watching")
-            return
-        }
-
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: .write,
-            queue: .main
-        )
-        source.setEventHandler { [weak self] in
-            Task { @MainActor in
-                self?.scheduleManifestCheck()
-            }
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        fsSource = source
+        watcher.start()
     }
 
     func stopWatching() {
-        fsSource?.cancel()
-        fsSource = nil
-        fsDebounceTask?.cancel()
-        fsDebounceTask = nil
-    }
-
-    private func scheduleManifestCheck() {
-        fsDebounceTask?.cancel()
-        fsDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else {
-                return
-            }
-            self?.checkManifestChanged()
-        }
+        watcher.stop()
     }
 
     /// Report plugins.yml as edited when it differs from what the app last read or wrote. A
