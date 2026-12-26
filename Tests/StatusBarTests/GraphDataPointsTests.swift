@@ -4,7 +4,8 @@ import Testing
 
 // MARK: - GraphDataPointsTests
 
-/// Serialized because every test changes `PreferencesModel.shared.graphDataPoints`.
+/// Serialized because every test changes `PreferencesModel.shared.graphDataPoints` and the
+/// graph's update interval.
 @MainActor
 @Suite(.serialized)
 struct GraphDataPointsTests {
@@ -12,6 +13,14 @@ struct GraphDataPointsTests {
     enum Graph: CaseIterable {
         case cpu
         case memory
+
+        @MainActor
+        var settings: any WidgetConfigProvider {
+            switch self {
+            case .cpu: CPUGraphSettings.shared
+            case .memory: MemoryGraphSettings.shared
+            }
+        }
     }
 
     /// The parts of a graph widget the tests drive.
@@ -53,18 +62,26 @@ struct GraphDataPointsTests {
         }
     }
 
-    /// Runs `body` with a started widget, then restores the shared setting.
+    /// Runs `body` with a started widget, then restores the shared settings.
+    ///
+    /// Only `body` adds points: on a busy Mac the widget's own timer could fire before the widget
+    /// reacts to a changed setting, and push out a point the test expects to keep.
     private func withWidget(
         _ graph: Graph, dataPoints: Int, _ body: (Driver) async throws -> Void
     ) async rethrows {
         let prefs = PreferencesModel.shared
         let original = prefs.graphDataPoints
         prefs.graphDataPoints = dataPoints
+        // applyConfig, unlike setting the property, never asks for the config file to be written.
+        let settings = graph.settings
+        let originalInterval = settings.exportConfig().filter { $0.key == "updateInterval" }
+        settings.applyConfig(["updateInterval": .double(3_600)])
         let driver = Driver(graph)
         driver.start()
         defer {
             driver.stop()
             prefs.graphDataPoints = original
+            settings.applyConfig(originalInterval)
         }
         try await body(driver)
     }
