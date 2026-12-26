@@ -218,34 +218,34 @@ final class MemoryGraphWidget: StatusBarWidget, EventEmitting {
         Int((graphValues.last ?? 0) * 100)
     }
 
-    func body() -> some View {
-        let settings = MemoryGraphSettings.shared
-        let activeColor = settings.thresholds.resolveColor(
+    private var activeColor: Color {
+        MemoryGraphSettings.shared.thresholds.resolveColor(
             for: graphValues.last ?? 0,
             fallback: Theme.memoryGraph
         )
+    }
+
+    func body() -> some View {
+        let settings = MemoryGraphSettings.shared
 
         HStack(spacing: 4) {
             if settings.displayMode != .numericOnly {
-                MiniGraphView(
-                    values: graphValues,
-                    strokeColor: activeColor,
-                    fillColor: activeColor.opacity(0.08)
-                )
+                MiniGraphView(label: "Memory Usage") { [self] in (graphValues, activeColor) }
+                    .frame(width: Theme.graphWidth, height: Theme.graphHeight)
             }
             if settings.displayMode != .graphOnly {
                 Text("\(latestUsagePercent)%")
                     .font(Theme.monoFont)
                     .foregroundStyle(activeColor)
                     .frame(minWidth: 32, alignment: .trailing)
+                    .accessibilityLabel("Memory Usage")
+                    .accessibilityValue("\(latestUsagePercent)%")
+                    .accessibilityHidden(settings.displayMode == .graphAndNumeric)
             }
         }
         .onTapGesture { [weak self] in
             self?.togglePopup()
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Memory Usage")
-        .accessibilityValue("\(latestUsagePercent)%")
     }
 
     // MARK: - Popup

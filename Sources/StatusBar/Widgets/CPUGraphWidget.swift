@@ -218,34 +218,34 @@ final class CPUGraphWidget: StatusBarWidget, EventEmitting {
         Int((graphValues.last ?? 0) * 100)
     }
 
-    func body() -> some View {
-        let settings = CPUGraphSettings.shared
-        let activeColor = settings.thresholds.resolveColor(
+    private var activeColor: Color {
+        CPUGraphSettings.shared.thresholds.resolveColor(
             for: graphValues.last ?? 0,
             fallback: Theme.cpuGraph
         )
+    }
+
+    func body() -> some View {
+        let settings = CPUGraphSettings.shared
 
         HStack(spacing: 4) {
             if settings.displayMode != .numericOnly {
-                MiniGraphView(
-                    values: graphValues,
-                    strokeColor: activeColor,
-                    fillColor: activeColor.opacity(0.08)
-                )
+                MiniGraphView(label: "CPU Usage") { [self] in (graphValues, activeColor) }
+                    .frame(width: Theme.graphWidth, height: Theme.graphHeight)
             }
             if settings.displayMode != .graphOnly {
                 Text("\(latestUsagePercent)%")
                     .font(Theme.monoFont)
                     .foregroundStyle(activeColor)
                     .frame(minWidth: 32, alignment: .trailing)
+                    .accessibilityLabel("CPU Usage")
+                    .accessibilityValue("\(latestUsagePercent)%")
+                    .accessibilityHidden(settings.displayMode == .graphAndNumeric)
             }
         }
         .onTapGesture { [weak self] in
             self?.togglePopup()
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("CPU Usage")
-        .accessibilityValue("\(latestUsagePercent)%")
     }
 
     // MARK: - Popup
@@ -390,45 +390,5 @@ private struct CPUPopupContent: View {
             .padding(.bottom, 8)
         }
         .frame(width: 300)
-    }
-}
-
-// MARK: - MiniGraphView
-
-struct MiniGraphView: View {
-    let values: [Double]
-    let strokeColor: Color
-    let fillColor: Color
-
-    var body: some View {
-        Canvas { context, size in
-            guard values.count >= 2 else {
-                return
-            }
-
-            let stepX = size.width / CGFloat(max(values.count - 1, 1))
-            var path = Path()
-
-            for (i, value) in values.enumerated() {
-                let x = CGFloat(i) * stepX
-                let y = size.height * (1 - CGFloat(value))
-                if i == 0 {
-                    path.move(to: CGPoint(x: x, y: y))
-                } else {
-                    path.addLine(to: CGPoint(x: x, y: y))
-                }
-            }
-
-            // Stroke
-            context.stroke(path, with: .color(strokeColor), lineWidth: 1.2)
-
-            // Fill
-            var fillPath = path
-            fillPath.addLine(to: CGPoint(x: CGFloat(values.count - 1) * stepX, y: size.height))
-            fillPath.addLine(to: CGPoint(x: 0, y: size.height))
-            fillPath.closeSubpath()
-            context.fill(fillPath, with: .color(fillColor))
-        }
-        .frame(width: Theme.graphWidth, height: Theme.graphHeight)
     }
 }
