@@ -329,6 +329,25 @@ struct PluginsInstallConfirmationTests {
 
     // MARK: - Dialog
 
+    @Test("The dialog says when it replaces a local plugin, which folder, and from which version")
+    func dialogNamesReplacedLocalPlugin() {
+        let candidate = InstallCandidate(
+            pluginID: Self.id, owner: "alice", repo: "weather", version: "2.0.0", zipSHA256: String(repeating: "a", count: 64)
+        )
+        let replace = PluginInstallConfirmation(
+            candidate: candidate, lockEntry: nil, installedVersion: "1.0.0", replacedLocalBundle: "dev.statusplugin"
+        )
+        #expect(replace.action == "Replace")
+        #expect(replace.title == "Replace local plugin \(Self.id)?")
+        #expect(replace.details.contains("Replaces: plugins/dev.statusplugin (local copy)"))
+        #expect(replace.details.contains("Version: 1.0.0 (local) → 2.0.0"))
+
+        let update = PluginInstallConfirmation(candidate: candidate, lockEntry: nil, installedVersion: "1.0.0")
+        #expect(update.title == "Update plugin \(Self.id)?")
+        #expect(update.details.contains("Version: 1.0.0 → 2.0.0"))
+        #expect(!update.details.contains("local"))
+    }
+
     @Test("Only the approve button within the time limit approves; Cancel is first and the default")
     func approvalNeedsSecondButtonInTime() {
         typealias Confirmer = AlertPluginInstallConfirmer

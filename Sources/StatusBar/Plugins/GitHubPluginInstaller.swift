@@ -235,12 +235,15 @@ final class GitHubPluginInstaller {
     ///     directory changes (e.g. to ask the user). Throwing aborts the install.
     ///   - lock: The plugins-lock.yml entry the caller is about to replace, so undoing an update
     ///     (it fails to load, or cannot be recorded) puts it back with the previous bundle.
+    ///   - replacingLocal: The local plugin the user asked to replace with this repository's release.
+    ///     Without it, an install that would replace a local plugin is refused.
     func install(
         from repository: GitHubRepository,
         version: String? = nil,
         verifyZip: ((_ version: String, _ zipSHA256: String) throws -> Void)? = nil,
         confirm: (@MainActor (InstallCandidate) async throws -> Void)? = nil,
-        lock: PluginLockContext? = nil
+        lock: PluginLockContext? = nil,
+        replacingLocal: LocalPluginReplacement? = nil
     ) async throws -> InstallResult {
         let (owner, repo) = (repository.owner, repository.repo)
         logger.info("Installing plugin from \(owner)/\(repo) (version: \(version ?? "latest"))")
@@ -267,7 +270,8 @@ final class GitHubPluginInstaller {
             repo: repo,
             resolvedVersion: releaseVersion,
             lock: lock,
-            download: PluginDownload(assetURL: asset.browserDownloadURL, zipSHA256: zipSHA256)
+            download: PluginDownload(assetURL: asset.browserDownloadURL, zipSHA256: zipSHA256),
+            replacingLocal: replacingLocal
         ) { manifest in
             try await confirm?(InstallCandidate(
                 pluginID: manifest.id, owner: owner, repo: repo, version: releaseVersion, zipSHA256: zipSHA256
@@ -343,17 +347,18 @@ final class GitHubPluginInstaller {
         resolvedVersion: String,
         lock: PluginLockContext? = nil,
         download: PluginDownload? = nil,
+        replacingLocal: LocalPluginReplacement? = nil,
         beforePlacing: (@MainActor (DylibPluginManifest) async throws -> Void)? = nil
     ) async throws -> PlacedPlugin {
         let (pluginBundle, tempDir) = try await extractAndValidate(zipData: zipData, assetName: assetName)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let manifest = try validateBundle(pluginBundle)
-        try checkOwnership(of: manifest.id, owner: owner, repo: repo)
+        try checkOwnership(of: manifest.id, owner: owner, repo: repo, replacingLocal: replacingLocal?.pluginID)
         if let beforePlacing {
             try await beforePlacing(manifest)
             // A confirmation dialog can stay open for a long time: check again what it saw.
-            try checkOwnership(of: manifest.id, owner: owner, repo: repo)
+            try checkOwnership(of: manifest.id, owner: owner, repo: repo, replacingLocal: replacingLocal?.pluginID)
         }
         let bundleName = try bundleName(for: manifest)
         let record = newRecord(manifest: manifest, bundleName: bundleName, owner: owner, repo: repo, version: resolvedVersion)
@@ -363,10 +368,12 @@ final class GitHubPluginInstaller {
                 assetURL: download?.assetURL, zipSHA256: download?.zipSHA256, resolvedAt: Date()
             )
         }
+        let previousRecord = store.record(forID: manifest.id)
         let intent = PendingPluginUpdate(
             pluginID: manifest.id, bundleFolder: "\(bundleName).statusplugin", backupFolder: nil, phase: .staged,
-            previousRecord: store.record(forID: manifest.id), lockSource: lock?.source,
-            previousLockEntry: lock?.previousEntry, newRecord: record, newLockEntry: lockEntry, earlierLockEntries: []
+            previousRecord: previousRecord, lockSource: lock?.source,
+            previousLockEntry: lock?.previousEntry, newRecord: record, newLockEntry: lockEntry, earlierLockEntries: [],
+            localReplacement: previousRecord?.isLocal == true ? replacingLocal : nil
         )
         let placement = try placeBundle(pluginBundle, intent: intent, lockStore: lock?.store)
         do {
@@ -808,11 +815,17 @@ extension GitHubPluginInstaller {
     /// downloaded manifest, so without this check another repository could publish the same id
     /// and replace the installed plugin, along with the source its record names. A plugin
     /// installed locally (`make dev`, or a folder copied into plugins/) is not replaced by a
-    /// download either. GitHub compares owner and repository names without case, and so does this.
-    func checkOwnership(of pluginID: String, owner: String, repo: String) throws {
+    /// download either, unless the user asked to replace that very plugin (`replacingLocal`, its
+    /// id) and the download comes from the repository its record names. GitHub compares owner and
+    /// repository names without case, and so does this.
+    func checkOwnership(of pluginID: String, owner: String, repo: String, replacingLocal: String? = nil) throws {
         let source = "github.com/\(owner)/\(repo)"
+        if let replacingLocal, replacingLocal != pluginID {
+            logger.error("\(source) was to replace \(replacingLocal), refusing a release with id \(pluginID)")
+            throw GitHubPluginError.pluginIDChanged(source: source, from: replacingLocal, to: pluginID)
+        }
         if let existing = store.record(forID: pluginID) {
-            if existing.isLocal {
+            if existing.isLocal, replacingLocal == nil {
                 throw GitHubPluginError.pluginIDTaken(
                     id: pluginID, source: source,
                     installedFrom: "a local copy (plugins/\(existing.bundleName).statusplugin)"
@@ -1213,7 +1226,8 @@ extension GitHubPluginInstaller {
             existing.updating(
                 name: manifest.name,
                 version: releaseVersion,
-                githubURL: normalizedURL
+                githubURL: normalizedURL,
+                isLocal: false
             )
         } else {
             InstalledPluginRecord(
@@ -1283,14 +1297,10 @@ extension GitHubPluginInstaller {
         if replacing, !pending {
             try? fm.removeItem(at: backupURL) // left over from an earlier run
         }
-        let recorded = PendingPluginUpdate(
-            pluginID: intent.pluginID, bundleFolder: intent.bundleFolder,
-            backupFolder: replacing ? backupURL.lastPathComponent : nil, phase: .staged,
-            previousRecord: intent.previousRecord, lockSource: intent.lockSource,
-            previousLockEntry: intent.previousLockEntry, newRecord: intent.newRecord,
-            newLockEntry: intent.newLockEntry, earlierLockEntries: [],
-            previousBundle: replacing ? PluginBundleIdentity(of: destURL) : nil, newBundle: PluginBundleIdentity(of: staged)
-        )
+        var recorded = intent
+        recorded.backupFolder = replacing ? backupURL.lastPathComponent : nil
+        recorded.previousBundle = replacing ? PluginBundleIdentity(of: destURL) : nil
+        recorded.newBundle = PluginBundleIdentity(of: staged)
         // On disk before the old bundle is moved aside, so a crash during the swap cannot lose it.
         let earlier = try backups.begin(recorded, store: store, lockStore: lockStore, for: destURL)
         do {

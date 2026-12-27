@@ -355,7 +355,11 @@ extension PluginsSection {
                 guard let source = PluginsManifestEntry.source(fromGitHubURL: update.githubURL) else {
                     throw PluginsManagerError.unknownPlugin(update.pluginID)
                 }
-                let result = try await manager.add(source: source, version: "latest")
+                // Pressing Update on a local plugin is the one way a download may replace it.
+                let isLocal = store.record(forID: update.pluginID)?.isLocal == true
+                let result = try await manager.add(
+                    source: source, version: "latest", replacingLocal: isLocal ? update.pluginID : nil
+                )
                 availableUpdates.removeAll { $0.pluginID == update.pluginID }
                 let record = result.record
                 guard result.action != .skipped else {

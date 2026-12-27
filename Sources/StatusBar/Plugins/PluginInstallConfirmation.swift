@@ -12,15 +12,55 @@ struct PluginInstallConfirmation {
     /// a first install.
     let previousVersion: String?
     let zipSHA256: String
+    /// Folder name of the local plugin this replaces; nil when it replaces none.
+    let replacedLocalBundle: String?
 
     @MainActor
-    init(candidate: InstallCandidate, lockEntry: PluginsLockEntry?, installedVersion: String? = nil) {
+    init(
+        candidate: InstallCandidate,
+        lockEntry: PluginsLockEntry?,
+        installedVersion: String? = nil,
+        replacedLocalBundle: String? = nil
+    ) {
         pluginID = candidate.pluginID
         repository = "\(candidate.owner)/\(candidate.repo)"
         version = candidate.version
         previousVersion = installedVersion.map(GitHubPluginInstaller.normalizeVersion)
             ?? lockEntry.map { GitHubPluginInstaller.normalizeVersion($0.resolvedVersion) }
         zipSHA256 = candidate.zipSHA256
+        self.replacedLocalBundle = replacedLocalBundle
+    }
+
+    /// Title of the approve button.
+    var action: String {
+        if replacedLocalBundle != nil {
+            return "Replace"
+        }
+        return previousVersion == nil ? "Install" : "Update"
+    }
+
+    var title: String {
+        "\(action) \(replacedLocalBundle == nil ? "" : "local ")plugin \(pluginID)?"
+    }
+
+    var details: String {
+        let isLocal = replacedLocalBundle != nil
+        let versionChange = previousVersion.map { "\($0)\(isLocal ? " (local)" : "") → \(version)" } ?? version
+        var lines = [
+            "Repository: github.com/\(repository)",
+            "Version: \(versionChange)",
+            "SHA-256: \(shortSHA256)…",
+            "",
+        ]
+        if let replacedLocalBundle {
+            lines.insert("Replaces: plugins/\(replacedLocalBundle) (local copy)", at: 0)
+            lines += [
+                "The local copy is deleted once the new version loads. If it does not load, the local copy is put back.",
+                "",
+            ]
+        }
+        lines.append("Plugins run with full app permissions. Only install from sources you trust.")
+        return lines.joined(separator: "\n")
     }
 
     /// Enough of the hash to compare by eye with plugins-lock.yml or the publisher's notes.
@@ -88,26 +128,13 @@ struct AlertPluginInstallConfirmer: PluginInstallConfirming {
     }
 
     func confirm(_ request: PluginInstallConfirmation) async -> Bool {
-        let action = request.previousVersion == nil ? "Install" : "Update"
-        let versionLine = if let previous = request.previousVersion {
-            "Version: \(previous) → \(request.version)"
-        } else {
-            "Version: \(request.version)"
-        }
-
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "\(action) plugin \(request.pluginID)?"
-        alert.informativeText = [
-            "Repository: github.com/\(request.repository)",
-            versionLine,
-            "SHA-256: \(request.shortSHA256)…",
-            "",
-            "Plugins run with full app permissions. Only install from sources you trust.",
-        ].joined(separator: "\n")
+        alert.messageText = request.title
+        alert.informativeText = request.details
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
-        let approve = alert.addButton(withTitle: action)
+        let approve = alert.addButton(withTitle: request.action)
         approve.keyEquivalent = ""
 
         // Requests from `sbar plugins install` arrive while another app is in front.
