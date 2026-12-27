@@ -976,6 +976,32 @@ extension DylibPluginLoader {
             return false
         }
     }
+
+    /// Whether the version installed at `bundleURL` only loads after a restart. Compares the disk
+    /// with what this process holds instead of reading `restartPendingIDs`, which does not follow
+    /// `sbar plugins sync`: that places versions, and puts old ones back, without activating them.
+    func isWaitingForRestart(
+        pluginID: String,
+        bundleURL: URL,
+        enabled: Bool,
+        store: PluginStore = .shared
+    ) -> Bool {
+        if isLoaded(pluginID) {
+            return needsRestart(toLoad: bundleURL, store: store)
+        }
+        // A plugin that is turned off does not load at the next start either.
+        guard enabled else {
+            return false
+        }
+        if needsRestart(toLoad: bundleURL, store: store) {
+            return true
+        }
+        // Placed, but nothing has tried to load it yet. One that failed to load is settled and has
+        // no phase; one whose update cannot be settled would not load after a restart either.
+        let updates = PluginUpdateBackups.shared
+        return updates.phase(for: bundleURL) == .metadataCommitted
+            && (try? updates.checkLoadAllowed(bundleURL)) != nil
+    }
 }
 
 // MARK: - Signature check

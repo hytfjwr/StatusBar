@@ -774,7 +774,8 @@ extension PluginsManager {
                 declaredVersion: entry.version,
                 resolvedVersion: lockEntry?.resolvedVersion,
                 zipSHA256: lockEntry?.zipSHA256,
-                pluginID: lockEntry?.pluginID
+                pluginID: lockEntry?.pluginID,
+                restartRequired: lockEntry.map { isWaitingForRestart(pluginID: $0.pluginID) } ?? false
             )
         }
     }
@@ -845,6 +846,18 @@ extension PluginsManager {
             }
             return activation
         }
+    }
+
+    /// Whether the installed version of a plugin only loads after a restart; false when it is not
+    /// installed.
+    func isWaitingForRestart(pluginID: String) -> Bool {
+        guard let record = pluginStore.record(forID: pluginID) else {
+            return false
+        }
+        return DylibPluginLoader.shared.isWaitingForRestart(
+            pluginID: record.id, bundleURL: installer.bundleURL(forBundleName: record.bundleName),
+            enabled: record.enabled, store: pluginStore
+        )
     }
 
     private func activateNow(pluginID: String) -> PluginActivation {

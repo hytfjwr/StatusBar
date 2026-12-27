@@ -449,10 +449,86 @@ struct PluginReloadTests {
             return
         }
         #expect(installed.version == "2.0.0")
+        #expect(installed.restartRequired == true)
         #expect(toasts.map(\.title) == ["Restart StatusBar"])
         #expect(toasts.first?.message
             == "Reload Fixture v2.0.0 is installed. The previous version keeps running until you restart StatusBar.")
         #expect(registry.sfSymbolName(for: ReloadFixture.widgetID) == ReloadFixture.v1Symbol)
+
+        // Installing the same version again changes nothing on disk, and it still waits.
+        let again = try await handler.handle(.pluginsInstall(source: "github:alice/reload", version: "2.0.0"))
+        guard case let .pluginInstalled(skipped) = again else {
+            Issue.record("Expected .pluginInstalled, got \(again)")
+            return
+        }
+        #expect(skipped.restartRequired == true)
+        #expect(toasts.count == 1)
+    }
+
+    @Test("The plugin list follows what sync places over a running plugin, and what it puts back")
+    func listReportsSyncedUpdate() async throws {
+        let fixture = try await ReloadFixture.build.value
+        let env = try PluginsSyncEnv.make()
+        defer { env.cleanup() }
+        let ids = try await ReloadEnv.make()
+        defer { ids.cleanup() }
+        for (tag, dylib) in [("1.0.0", fixture.v1), ("2.0.0", fixture.v2)] {
+            try env.client.publish(
+                owner: "alice", repo: "synced", tag: tag,
+                zip: PluginArchiveTestSupport.makeZip(files: [
+                    "x.statusplugin/manifest.json": ids.manifestData(version: tag),
+                    "x.statusplugin/plugin.dylib": Data(contentsOf: dylib),
+                ])
+            )
+        }
+        func sync(to version: String) async throws -> [Bool?] {
+            try env.manifestStore.saveManifest(PluginsManifest(plugins: [
+                PluginsManifestEntry(source: "github:alice/synced", version: version),
+            ]))
+            let result = try await env.manager.sync()
+            try #require(result.errors.isEmpty, "Unexpected errors: \(result.errors)")
+            return env.manager.manifestEntryDTOs().map(\.restartRequired)
+        }
+        let registry = WidgetRegistry(store: RecordingLayoutStore())
+
+        // A new plugin is only placed by the sync; the next start loads it.
+        #expect(try await sync(to: "1.0.0") == [true])
+        let loaded = DylibPluginLoader.shared.activate(
+            pluginID: ids.pluginID, bundleURL: env.bundleURL(ids.pluginID), enabled: true,
+            into: registry, store: env.store
+        )
+        try #require(isLoadedOutcome(loaded), "Unexpected outcome: \(loaded)")
+        defer { DylibPluginLoader.shared.markForRemoval(pluginID: ids.pluginID, from: registry) }
+        #expect(env.manager.manifestEntryDTOs().map(\.restartRequired) == [false])
+
+        #expect(try await sync(to: "2.0.0") == [true])
+        // Back to the version that is running.
+        #expect(try await sync(to: "1.0.0") == [false])
+    }
+
+    @Test("A plugin that is turned off or failed to load does not wait for a restart")
+    func notWaitingWhenRestartWouldNotHelp() async throws {
+        let env = try PluginsSyncEnv.make()
+        defer { env.cleanup() }
+        let id = "com.test.unloadable.\(UUID().uuidString)"
+        // The stand-in dylib passes the installer's checks, but cannot be opened.
+        try env.client.publish(
+            owner: "alice", repo: "unloadable", tag: "1.0.0",
+            zip: PluginArchiveTestSupport.makePluginZip(id: id, folder: "x")
+        )
+        let record = try await env.manager.add(source: "github:alice/unloadable", version: "1.0.0").record
+        #expect(env.manager.isWaitingForRestart(pluginID: id))
+
+        env.store.setEnabled(false, for: id)
+        #expect(!env.manager.isWaitingForRestart(pluginID: id))
+
+        env.store.setEnabled(true, for: id)
+        guard case .failed = await env.manager.activate(record) else {
+            Issue.record("Expected the stand-in dylib not to load")
+            return
+        }
+        #expect(!env.manager.isWaitingForRestart(pluginID: id))
+        #expect(!env.manager.isWaitingForRestart(pluginID: "com.test.not-installed"))
     }
 
     @Test("The sync toast says placed versions load at a restart, and only then")

@@ -66,12 +66,18 @@ struct PluginsListCommand: ParsableCommand {
             return
         }
         for entry in entries {
-            let resolved = entry.resolvedVersion.map { "resolved=\($0)" } ?? "unresolved"
-            print("\(entry.source) [declared=\(entry.declaredVersion)] [\(resolved)]")
+            print(Self.textLine(entry))
         }
     }
 
-    private func jsonOutput(_ entries: [PluginManifestEntryDTO]) -> String {
+    static func textLine(_ entry: PluginManifestEntryDTO) -> String {
+        let resolved = entry.resolvedVersion.map { "resolved=\($0)" } ?? "unresolved"
+        let line = "\(entry.source) [declared=\(entry.declaredVersion)] [\(resolved)]"
+        // nil: an app from before the field was added, which cannot tell.
+        return entry.restartRequired == true ? "\(line) [restart required]" : line
+    }
+
+    func jsonOutput(_ entries: [PluginManifestEntryDTO]) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(entries),
@@ -117,19 +123,23 @@ struct PluginsInstallCommand: ParsableCommand {
         guard case let .pluginInstalled(installed) = payload else {
             throw ExitCode.failure
         }
-        // The reply does not say whether the app could load the new version right away.
-        FileHandle.standardError.write(Data(
-            "If an earlier version of this plugin was running, restart StatusBar to switch to the new one.\n".utf8
-        ))
 
         if options.json {
             print(jsonOutput(installed))
             return
         }
-        print("Installed \(installed.name) v\(installed.version) (\(installed.source))")
+        print(Self.text(installed))
     }
 
-    private func jsonOutput(_ dto: InstalledPluginDTO) -> String {
+    static func text(_ installed: InstalledPluginDTO) -> String {
+        let line = "Installed \(installed.name) v\(installed.version) (\(installed.source))"
+        // nil: an app from before the field was added, which cannot tell.
+        return installed.restartRequired == true
+            ? "\(line)\nRestart StatusBar to load v\(installed.version)."
+            : line
+    }
+
+    func jsonOutput(_ dto: InstalledPluginDTO) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
