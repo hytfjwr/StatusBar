@@ -86,8 +86,12 @@ struct PluginBundleIdentity: Codable, Equatable {
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
         version = (try? JSONDecoder().decode(DylibPluginManifest.self, from: Data(contentsOf: manifestURL)))?.version
         dylibSHA256 = (try? PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true))
-            .flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
-            .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+            .flatMap { try? Self.sha256(ofFileAt: $0) }
+    }
+
+    static func sha256(ofFileAt url: URL) throws -> String {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -382,8 +386,8 @@ final class PluginUpdateBackups {
     /// install that fails to load has no version to go back to, so it stays installed and the load
     /// error is thrown (it is listed under load errors, as before; undoing it would only make the
     /// next sync download it again). A bundle without a pending update just loads. Another copy of
-    /// the plugin already running (`duplicatePluginID`) says nothing about the update, so it is
-    /// left pending.
+    /// the plugin already running (`duplicatePluginID`), or older code of it still held by the
+    /// process (`restartRequired`), says nothing about the update, so it is left pending.
     func settle<T>(_ bundleURL: URL, load: () throws -> T) throws -> T {
         try checkLoadAllowed(bundleURL)
         guard let transaction = transactions[Self.key(bundleURL)] else {
@@ -393,8 +397,12 @@ final class PluginUpdateBackups {
         do {
             value = try load()
         } catch {
-            if case PluginLoadError.duplicatePluginID = error {
+            switch error {
+            case PluginLoadError.duplicatePluginID,
+                 PluginLoadError.restartRequired:
                 throw error
+            default:
+                break
             }
             guard transaction.update.backupFolder != nil else {
                 finishLoaded(bundleURL)

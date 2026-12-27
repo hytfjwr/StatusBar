@@ -51,6 +51,8 @@ enum PluginLoadError: Error, LocalizedError {
     case updateNotSettled(String)
     /// An official plugin whose code signature did not verify, under `PluginSignaturePolicy.reject`.
     case untrustedSignature(id: String, reason: String)
+    /// The process still holds other code for this plugin, so what is on disk cannot be loaded.
+    case restartRequired(String)
 
     var errorDescription: String? {
         func redact(_ url: URL) -> String {
@@ -94,6 +96,9 @@ enum PluginLoadError: Error, LocalizedError {
         case let .untrustedSignature(id, reason):
             return "The code signature of the official plugin \(id) could not be verified (\(reason)),"
                 + " so it was not loaded. Update the plugin to its latest release."
+        case let .restartRequired(id):
+            return "This version of \(id) cannot be loaded until StatusBar restarts:"
+                + " the app still holds the code it loaded before."
         case let .duplicateBundle(id, bundle, recordedBundle):
             return "plugins/\(bundle).statusplugin holds \(id), which is installed as plugins/\(recordedBundle)"
                 + ".statusplugin, so only that copy is used. Remove one of them."
@@ -161,14 +166,18 @@ enum PluginActivation {
     case failed(any Error)
     /// The plugin is turned off in Preferences, so it was installed but not loaded.
     case disabled
+    /// The new version (its manifest as on disk) is installed but loads at the next start.
+    /// `previousRunning`: the version before it keeps running meanwhile.
+    case restartRequired(DylibPluginManifest, previousRunning: Bool)
 
-    /// What to tell the user when the new version of `name` did not end up running; nil when it
-    /// did, or when the plugin is turned off. `previousVersion` is the version the registry holds
-    /// after an update was undone.
+    /// What to tell the user when the new version of `name` failed to run; nil when it is running,
+    /// waits for a restart (`restartMessage`), or the plugin is turned off. `previousVersion` is
+    /// the version the registry holds after an update was undone.
     func failureMessage(name: String, newVersion: String, previousVersion: String?) -> String? {
         switch self {
         case .disabled,
-             .loaded:
+             .loaded,
+             .restartRequired:
             return nil
         case let .rolledBack(error, previousRunning):
             guard let previousVersion else {
@@ -182,6 +191,36 @@ enum PluginActivation {
             return "\(name) v\(newVersion) was installed but could not be loaded: \(error.localizedDescription)"
         }
     }
+
+    /// What to tell the user when the new version of `name` waits for a restart; nil otherwise.
+    func restartMessage(name: String, newVersion: String) -> String? {
+        guard case let .restartRequired(_, previousRunning) = self else {
+            return nil
+        }
+        let next = previousRunning
+            ? "The previous version keeps running until you restart StatusBar."
+            : "Restart StatusBar to load it."
+        return "\(name) v\(newVersion) is installed. \(next)"
+    }
+}
+
+// MARK: - LoadedCode
+
+/// A dylib this process has opened: the plugin, the file and what it held at the time.
+private struct LoadedCode: Hashable {
+    let pluginID: String
+    let path: String
+    let sha256: String
+
+    init(pluginID: String, dylibURL: URL) throws {
+        self.pluginID = pluginID
+        path = dylibURL.resolvingSymlinksInPath().path
+        do {
+            sha256 = try PluginBundleIdentity.sha256(ofFileAt: dylibURL)
+        } catch {
+            throw PluginLoadError.unreadableBundle("\(dylibURL.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
 }
 
 // MARK: - DylibPluginLoader
@@ -192,6 +231,14 @@ final class DylibPluginLoader {
 
     /// Routes trigger events to plugin widgets based on their subscriptions.
     let eventRouter = EventRouter()
+
+    /// Every dylib opened so far, and never removed from: an image with Swift classes stays mapped
+    /// after `dlclose`, and opening its path again returns the old code even when the file has been
+    /// replaced. Static because that holds for the whole process.
+    private static var loadedCode: Set<LoadedCode> = []
+
+    /// Plugins with an installed version that waits for a restart.
+    private(set) var restartPendingIDs: Set<String> = []
 
     /// Retained dlopen handles keyed by plugin id. Must be released AFTER plugin objects.
     private var loadedHandles: [String: UnsafeMutableRawPointer] = [:]
@@ -376,11 +423,21 @@ final class DylibPluginLoader {
                 // An update left pending by the last run did not load; its previous version is
                 // back in place, so load that.
                 logger.warning("Update of \(pluginID) did not load and was undone: \(reason)")
-                Self.postDeferredToast(
-                    title: "Plugin update undone",
-                    message: "\(pluginID) did not load in its new version, so the previous one was restored. \(reason)"
-                )
-                manifest = try load(bundleURL: bundleURL, into: registry, store: store)
+                let undone = "\(pluginID) did not load in its new version, so the previous one was restored."
+                do {
+                    manifest = try load(bundleURL: bundleURL, into: registry, store: store)
+                } catch PluginLoadError.restartRequired {
+                    // The new version was opened before it failed, so its code is in the way.
+                    restartPendingIDs.insert(pluginID)
+                    Self.postDeferredToast(
+                        title: "Plugin update undone", message: "\(undone) Restart StatusBar to load it. \(reason)"
+                    )
+                    throw PluginLoadError.restartRequired(pluginID)
+                } catch {
+                    Self.postDeferredToast(title: "Plugin update undone", message: "\(undone) \(reason)")
+                    throw error
+                }
+                Self.postDeferredToast(title: "Plugin update undone", message: "\(undone) \(reason)")
             }
             syncStoreRecord(for: bundleName, manifest: manifest, store: store)
             return PluginLoadResult(manifest: manifest, error: nil)
@@ -571,32 +628,8 @@ final class DylibPluginLoader {
         into registry: WidgetRegistry,
         store: PluginStore
     ) throws -> DylibPluginManifest {
-        try PluginBundleChecks.requireBundleFolder(bundleURL)
-        let manifestURL = bundleURL.appendingPathComponent("manifest.json")
-        let manifest = try readManifest(at: manifestURL, followLinks: false)
-
-        // Validate manifest fields
-        try validateManifestFields(manifest)
-
-        // Version compatibility check
-        try PluginBundleChecks.checkCompatibility(of: manifest)
-
-        // Reject duplicate plugin IDs
-        guard loadedHandles[manifest.id] == nil else {
-            throw PluginLoadError.duplicatePluginID(manifest.id)
-        }
-
-        // Find the dylib. The manifest's own `sha256` is not checked: the plugin wrote it, so it
-        // proves nothing about who built the dylib. Downloads are checked against plugins-lock.yml.
-        let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true)
-        try PluginBundleChecks.checkOwnership(of: bundleURL, dylib: dylibURL)
-        try checkSignature(of: manifest, bundleURL: bundleURL, dylibURL: dylibURL, store: store)
-
-        // dlopen
-        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
-            let errorMessage = String(cString: dlerror())
-            throw PluginLoadError.dlopenFailed(errorMessage)
-        }
+        let (manifest, dylibURL) = try checkBundle(bundleURL, store: store, rejectingLoadedID: true)
+        let handle = try openDylib(at: dylibURL, pluginID: manifest.id)
 
         // dlsym for the factory function
         let symbolName = manifest.entrySymbol
@@ -637,7 +670,8 @@ final class DylibPluginLoader {
 
     // MARK: - Dev Load
 
-    /// Load a plugin in development mode (skips version compatibility checks).
+    /// Load a plugin in development mode (skips version compatibility checks). A rebuilt dylib
+    /// cannot replace one this process has opened before; that needs a restart.
     @discardableResult
     func loadDev(bundleURL: URL, into registry: WidgetRegistry) throws -> DylibPluginManifest {
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
@@ -648,7 +682,7 @@ final class DylibPluginLoader {
 
         // Skip version compatibility check for dev mode
 
-        // Reject duplicate plugin IDs to avoid leaking dlopen handles across hot-reloads
+        // Reject duplicate plugin IDs to avoid leaking dlopen handles
         guard loadedHandles[manifest.id] == nil else {
             throw PluginLoadError.duplicatePluginID(manifest.id)
         }
@@ -656,11 +690,7 @@ final class DylibPluginLoader {
         // Find the dylib. A bundle being developed may link to its build output.
         let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true, followLinks: true)
 
-        // dlopen
-        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
-            let errorMessage = String(cString: dlerror())
-            throw PluginLoadError.dlopenFailed(errorMessage)
-        }
+        let handle = try openDylib(at: dylibURL, pluginID: manifest.id)
 
         // dlsym for the factory function
         let symbolName = manifest.entrySymbol
@@ -715,8 +745,9 @@ final class DylibPluginLoader {
 
     // MARK: - Unload
 
-    /// Mark a plugin for removal. Stops widgets immediately, but full cleanup requires restart.
+    /// Mark a plugin for removal. Stops widgets immediately; its code stays mapped until restart.
     func markForRemoval(pluginID: String, from registry: WidgetRegistry) {
+        restartPendingIDs.remove(pluginID)
         // Unregister widgets BEFORE dlclose so the registry does not retain
         // AnyStatusBarWidget wrappers whose class metadata lives in the unloaded dylib.
         let oldWidgetIDs = Set(widgetIDs(for: pluginID))
@@ -725,9 +756,10 @@ final class DylibPluginLoader {
         teardown(pluginID: pluginID)
     }
 
-    // MARK: - Hot Reload
+    // MARK: - Reload
 
-    /// Unload an existing plugin and load the updated version from disk.
+    /// Unload a plugin and load it again from disk. When what is on disk is other code than the
+    /// process holds, nothing is unloaded and `PluginLoadError.restartRequired` is thrown.
     @discardableResult
     func reload(
         pluginID: String,
@@ -735,16 +767,21 @@ final class DylibPluginLoader {
         into registry: WidgetRegistry,
         store: PluginStore = .shared
     ) throws -> DylibPluginManifest {
+        // Asked first, so the running version is not taken down for one that cannot be loaded.
+        if isLoaded(pluginID), needsRestart(toLoad: bundleURL, store: store) {
+            throw PluginLoadError.restartRequired(pluginID)
+        }
+
         // Remove widgets from registry (releases AnyStatusBarWidget closure captures)
         let oldWidgetIDs = Set(widgetIDs(for: pluginID))
         registry.unregisterWidgets(ids: oldWidgetIDs, preserveLayout: true)
         eventRouter.unregisterPlugin(pluginID)
 
-        // Tear down old plugin and dylib, then load the new version
+        // Tear down the old plugin and its handle, then load from disk
         teardown(pluginID: pluginID)
         do {
             let manifest = try loadSettlingUpdate(bundleURL: bundleURL, into: registry, store: store)
-            logger.info("Hot-reloaded plugin: \(manifest.name) v\(manifest.version)")
+            logger.info("Reloaded plugin: \(manifest.name) v\(manifest.version)")
             return manifest
         } catch let PluginUpdateError.rolledBack(id, reason) {
             // load() put the previous version back at the same path; load it so its widgets
@@ -761,8 +798,9 @@ final class DylibPluginLoader {
     }
 
     /// Load a plugin that was just installed or updated, and start its widgets. A plugin that is
-    /// already running (an older version) is reloaded instead: loading it a second time would
-    /// fail as a duplicate. Every install path goes through here so they report the same result.
+    /// already loaded is reloaded instead: loading it a second time would fail as a duplicate.
+    /// When it holds an older version, that one is left running and the new one waits for a
+    /// restart. Every install path goes through here so they report the same result.
     /// A plugin turned off in Preferences (`enabled` false) is not loaded: its code does not run
     /// until the user turns it on.
     func activate(
@@ -773,6 +811,11 @@ final class DylibPluginLoader {
         store: PluginStore = .shared
     ) -> PluginActivation {
         guard enabled else {
+            // Turned off while running: its old code is still loaded, and is what turning it on
+            // again shows until a restart.
+            if isLoaded(pluginID), needsRestart(toLoad: bundleURL, store: store) {
+                restartPendingIDs.insert(pluginID)
+            }
             return .disabled
         }
         do {
@@ -782,7 +825,13 @@ final class DylibPluginLoader {
                 try loadSettlingUpdate(bundleURL: bundleURL, into: registry, store: store)
             }
             startWidgets(of: pluginID, in: registry)
+            restartPendingIDs.remove(pluginID)
             return .loaded(manifest)
+        } catch PluginLoadError.restartRequired {
+            let manifest = fallbackManifest(bundleURL)
+            restartPendingIDs.insert(pluginID)
+            logger.notice("\(pluginID) v\(manifest.version) is installed and waits for a restart")
+            return .restartRequired(manifest, previousRunning: isLoaded(pluginID))
         } catch let error as PluginUpdateError {
             guard case .rolledBack = error else {
                 return .failed(error)
@@ -792,6 +841,7 @@ final class DylibPluginLoader {
             if previousRunning {
                 startWidgets(of: pluginID, in: registry)
             }
+            restartPendingIDs.remove(pluginID)
             return .rolledBack(error, previousRunning: previousRunning)
         } catch {
             return .failed(error)
@@ -808,7 +858,8 @@ final class DylibPluginLoader {
         }
     }
 
-    /// Release plugin instance and close dylib handle.
+    /// Release plugin instance and close dylib handle. The image itself may stay mapped
+    /// (`loadedCode`).
     private func teardown(pluginID: String) {
         loadedPlugins.removeValue(forKey: pluginID)
         if let handle = loadedHandles.removeValue(forKey: pluginID) {
@@ -850,6 +901,79 @@ final class DylibPluginLoader {
         }
         if manifest.name.wholeMatch(of: namePattern) == nil {
             throw PluginLoadError.invalidManifestField("name", manifest.name)
+        }
+    }
+}
+
+// MARK: - Opening a dylib
+
+extension DylibPluginLoader {
+    /// Everything that is checked before a bundle's dylib is opened. `rejectingLoadedID` is false
+    /// when asking about a new version of a plugin that is still loaded.
+    private func checkBundle(
+        _ bundleURL: URL,
+        store: PluginStore,
+        rejectingLoadedID: Bool
+    ) throws -> (manifest: DylibPluginManifest, dylibURL: URL) {
+        try PluginBundleChecks.requireBundleFolder(bundleURL)
+        let manifestURL = bundleURL.appendingPathComponent("manifest.json")
+        let manifest = try readManifest(at: manifestURL, followLinks: false)
+
+        // Validate manifest fields
+        try validateManifestFields(manifest)
+
+        // Version compatibility check
+        try PluginBundleChecks.checkCompatibility(of: manifest)
+
+        // Reject duplicate plugin IDs
+        guard !rejectingLoadedID || loadedHandles[manifest.id] == nil else {
+            throw PluginLoadError.duplicatePluginID(manifest.id)
+        }
+
+        // Find the dylib. The manifest's own `sha256` is not checked: the plugin wrote it, so it
+        // proves nothing about who built the dylib. Downloads are checked against plugins-lock.yml.
+        let dylibURL = try PluginBundleChecks.dylibURL(in: bundleURL, allowLegacyName: true)
+        try PluginBundleChecks.checkOwnership(of: bundleURL, dylib: dylibURL)
+        try checkSignature(of: manifest, bundleURL: bundleURL, dylibURL: dylibURL, store: store)
+        return (manifest, dylibURL)
+    }
+
+    /// Whether this process holds code other than `code` for the same plugin or the same file.
+    private static func holdsOtherCode(than code: LoadedCode) -> Bool {
+        loadedCode.contains {
+            ($0.pluginID == code.pluginID || $0.path == code.path) && $0.sha256 != code.sha256
+        }
+    }
+
+    /// The only way a plugin's dylib is opened, so that nothing is opened unrecorded.
+    private func openDylib(at dylibURL: URL, pluginID: String) throws -> UnsafeMutableRawPointer {
+        let code = try LoadedCode(pluginID: pluginID, dylibURL: dylibURL)
+        // `dlopen` would succeed, but hand back the code loaded before.
+        guard !Self.holdsOtherCode(than: code) else {
+            throw PluginLoadError.restartRequired(pluginID)
+        }
+        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
+            let errorMessage = String(cString: dlerror())
+            throw PluginLoadError.dlopenFailed(errorMessage)
+        }
+        // Before anything else can fail: the image may stay mapped whatever happens next.
+        Self.loadedCode.insert(code)
+        return handle
+    }
+
+    /// Whether the bundle passes every check before `dlopen` but holds other code than the process
+    /// does. A bundle that fails a check is not this: loading it fails and undoes its update.
+    private func needsRestart(toLoad bundleURL: URL, store: PluginStore) -> Bool {
+        // The load that follows checks the signature again and records its own warning.
+        let warnings = signatureWarnings
+        defer { signatureWarnings = warnings }
+        do {
+            try Self.checkPluginsDirectory(bundleURL.deletingLastPathComponent())
+            try PluginUpdateBackups.shared.checkLoadAllowed(bundleURL)
+            let (manifest, dylibURL) = try checkBundle(bundleURL, store: store, rejectingLoadedID: false)
+            return try Self.holdsOtherCode(than: LoadedCode(pluginID: manifest.id, dylibURL: dylibURL))
+        } catch {
+            return false
         }
     }
 }

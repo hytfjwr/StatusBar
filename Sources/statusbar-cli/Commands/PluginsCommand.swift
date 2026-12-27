@@ -117,6 +117,10 @@ struct PluginsInstallCommand: ParsableCommand {
         guard case let .pluginInstalled(installed) = payload else {
             throw ExitCode.failure
         }
+        // The reply does not say whether the app could load the new version right away.
+        FileHandle.standardError.write(Data(
+            "If an earlier version of this plugin was running, restart StatusBar to switch to the new one.\n".utf8
+        ))
 
         if options.json {
             print(jsonOutput(installed))

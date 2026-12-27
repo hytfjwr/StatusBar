@@ -12,6 +12,7 @@ struct PluginsInstallCommandHandler: CommandHandling {
     /// Installs through the manager, so the request waits for the same confirmation dialog as
     /// Preferences before any plugin code is placed or loaded.
     var manager: PluginsManager = .shared
+    var postToast: @MainActor (ToastRequest) -> Void = { ToastManager.shared.post($0) }
 
     func handle(_ command: IPCCommand) async throws -> IPCPayload {
         guard case let .pluginsInstall(source, version) = command else {
@@ -52,6 +53,16 @@ struct PluginsInstallCommandHandler: CommandHandling {
             ) {
                 logger.warning("\(record.id) did not load after the install: \(message)")
                 throw IPCError.internalError(message)
+            }
+            // The install succeeded, and the reply has no field to say it is not running yet.
+            if let message = activation.restartMessage(name: record.name, newVersion: record.version) {
+                postToast(ToastRequest(
+                    title: "Restart StatusBar",
+                    message: message,
+                    icon: "arrow.clockwise.circle",
+                    level: .warning,
+                    duration: 12
+                ))
             }
         }
 
