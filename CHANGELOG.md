@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-27
+
+- fix(plugins): let Update replace a local plugin with its published version (#201)
+- fix(plugins): let local plugins be removed, moving them to the Trash (#200)
+- fix: ask for a restart when an updated plugin's old code is still loaded (#199)
+- fix(toast): close the toast panel while the display is asleep (#198)
+- perf(disk, battery, date, custom widgets): show numbers without the rolling-digit animation (#197)
+- test: keep the graph widgets' own timer out of the data point tests (#196)
+- test: wait for the peer to close before expecting EPIPE (#195)
+- perf(cpu, memory): redraw the graph without a SwiftUI update (#190)
+- perf: watch only the top edge of the screen for auto-hide (#193)
+- fix: detect plugins.yml edits that overwrite the file in place (#194)
+- perf(bluetooth): ask the kernel for battery services instead of walking the registry (#188)
+- test: wait longer for an IPC answer when the Mac is busy (#192)
+- perf(network): draw the speeds without a SwiftUI update (#189)
+- fix: reload config.yml when it is overwritten in place (#191)
+- ci: run lint-and-format on Linux (#187)
+- fix(cpu, memory): draw as many graph points as graphs.dataPoints says (#186)
+- perf(cpu, memory): show percentages without the rolling-digit animation (#185)
+- perf(network): show speeds without the rolling-digit animation (#184)
+- fix: open widget popups from the bar on a display with a notch (#181)
+- fix: keep tests from writing the user's config.yml (#180)
+
 ## [0.22.0] - 2026-12-20
 
 - feat: check official plugins' code signature before loading them (warn only) (#178)
