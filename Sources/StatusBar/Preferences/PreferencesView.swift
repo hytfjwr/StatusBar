@@ -163,6 +163,20 @@ struct SliderRow: View {
     }
 }
 
+// MARK: - Slider value digits
+
+extension Binding<Double> {
+    /// Stores the value with the digits its label shows. SwiftUI's slider multiplies the step, so
+    /// 15% arrives as 0.15000000000000002, and all of those digits can end up in config.yml.
+    func rounded(toFractionDigits digits: Int) -> Self {
+        let scale = pow(10, Double(digits))
+        return Self(
+            get: { wrappedValue },
+            set: { wrappedValue = ($0 * scale).rounded() / scale }
+        )
+    }
+}
+
 // MARK: - DoubleSliderRow
 
 struct DoubleSliderRow: View {
@@ -194,7 +208,7 @@ struct DoubleSliderRow: View {
         HStack {
             Text(label)
                 .frame(width: 120, alignment: .leading)
-            Slider(value: $value, in: range, step: step)
+            Slider(value: $value.rounded(toFractionDigits: fractionDigits), in: range, step: step)
             Text(formattedValue)
                 .monospacedDigit()
                 .frame(width: 50, alignment: .trailing)
@@ -239,7 +253,7 @@ struct OpacityRow: View {
         HStack {
             Text(label)
                 .frame(width: 120, alignment: .leading)
-            Slider(value: $value, in: range, step: 0.05)
+            Slider(value: $value.rounded(toFractionDigits: 2), in: range, step: 0.05)
             Text("\(Int(value * 100))%")
                 .monospacedDigit()
                 .frame(width: 50, alignment: .trailing)
