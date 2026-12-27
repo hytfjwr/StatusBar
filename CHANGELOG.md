@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-27
+
+- chore(deps): bump github.com/jpsim/yams from 6.3.0 to 6.4.1 (#183)
+- fix(preferences): store slider values with the digits their labels show (#204)
+- feat: tell in sbar whether a plugin version waits for a restart (#203)
+
 ## [0.22.1] - 2026-12-27
 
 - fix(plugins): let Update replace a local plugin with its published version (#201)
