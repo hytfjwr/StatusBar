@@ -21,6 +21,18 @@ struct PluginLockContext {
     var newEntry: PluginsLockEntry?
 }
 
+// MARK: - LocalPluginReplacement
+
+/// The user asked to replace a local plugin with its published version. plugins.yml does not have to
+/// list a local plugin, so replacing one can add its entry; undoing the replacement takes that back,
+/// or every later sync would try, and be refused, to install over the restored local plugin.
+struct LocalPluginReplacement: Codable {
+    let pluginID: String
+    /// The plugins.yml entry for the source before the replacement; nil when it had none.
+    let previousManifestEntry: PluginsManifestEntry?
+    let newManifestEntry: PluginsManifestEntry
+}
+
 // MARK: - PluginTransactionPhase
 
 /// How far an install or update got. Written to `.pending-updates.json` before each step, so a
@@ -50,7 +62,7 @@ struct PendingPluginUpdate: Codable {
     let bundleFolder: String
     /// The hidden folder holding the previous version; nil for a first install (undoing it removes
     /// the new bundle).
-    let backupFolder: String?
+    var backupFolder: String?
     var phase: PluginTransactionPhase
     /// Registry record before the install; nil when there was none.
     let previousRecord: InstalledPluginRecord?
@@ -67,6 +79,8 @@ struct PendingPluginUpdate: Codable {
     var previousBundle: PluginBundleIdentity?
     /// What the new bundle held when it was staged.
     var newBundle: PluginBundleIdentity?
+    /// Set when what this replaces is a local plugin.
+    var localReplacement: LocalPluginReplacement?
 }
 
 // MARK: - PluginBundleIdentity
@@ -261,6 +275,11 @@ final class PluginUpdateBackups {
 
     func phase(for bundleURL: URL) -> PluginTransactionPhase? {
         transactions[Self.key(bundleURL)]?.update.phase
+    }
+
+    /// Whether an update that is not settled yet replaced a local plugin, whose only copy is the backup.
+    func replacesLocalPlugin(at bundleURL: URL) -> Bool {
+        transactions[Self.key(bundleURL)]?.update.localReplacement != nil
     }
 
     // MARK: Checks
@@ -482,6 +501,7 @@ final class PluginUpdateBackups {
     /// can be repeated, so a crash or a failure part way is finished by a later attempt or the next
     /// startup. The lock entry is put back only when it is still the one this install wrote (or
     /// already the previous one): an entry someone else changed meanwhile is kept, and reported.
+    /// Undoing the replacement of a local plugin puts its plugins.yml entry back the same way.
     func rollBack(_ bundleURL: URL) -> RestoreOutcome {
         let key = Self.key(bundleURL)
         guard let transaction = transactions[key] else {
@@ -499,6 +519,11 @@ final class PluginUpdateBackups {
                 lockConflict = try !lockStore.restoreLockEntry(
                     source: source, to: update.previousLockEntry,
                     ifCurrentIsOneOf: [update.newLockEntry] + update.earlierLockEntries
+                )
+            }
+            if let replacement = update.localReplacement {
+                try transaction.lockStore?.restoreManifestEntry(
+                    to: replacement.previousManifestEntry, ifCurrentIs: replacement.newManifestEntry
                 )
             }
             try setPhase(.restored, for: bundleURL)

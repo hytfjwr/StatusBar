@@ -331,14 +331,17 @@ final class PluginsManager {
     /// Append (or update) an entry in plugins.yml and immediately install the plugin.
     /// Installs first and only persists the manifest if the install succeeds, so a failed
     /// network request never leaves a poisoned entry in plugins.yml.
+    /// - Parameter replacingLocal: Id of the local plugin the user asked to replace with this
+    ///   source's version (the Update button in Preferences). Nil everywhere else: then an install
+    ///   that would replace a local plugin is refused.
     @discardableResult
-    func add(source: String, version: String) async throws -> AddResult {
+    func add(source: String, version: String, replacingLocal: String? = nil) async throws -> AddResult {
         try await serializeMutation { [self] in
-            try await unsafeAdd(source: source, version: version)
+            try await unsafeAdd(source: source, version: version, replacingLocal: replacingLocal)
         }
     }
 
-    private func unsafeAdd(source: String, version: String) async throws -> AddResult {
+    private func unsafeAdd(source: String, version: String, replacingLocal: String?) async throws -> AddResult {
         try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
         try checkManifestDeclared()
         let entry = PluginsManifestEntry(source: source, version: version)
@@ -347,8 +350,17 @@ final class PluginsManager {
         }
 
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
+        let replacement = replacingLocal.map { pluginID in
+            LocalPluginReplacement(
+                pluginID: pluginID,
+                previousManifestEntry: manifestStore.currentManifest.plugins.first { $0.sourceKey == entry.sourceKey },
+                newManifestEntry: entry
+            )
+        }
         // Install first so a failure does not pollute plugins.yml.
-        let outcome = try await applyEntry(entry, lock: manifestStore.currentLock, frozen: false)
+        let outcome = try await applyEntry(
+            entry, lock: manifestStore.currentLock, frozen: false, replacingLocal: replacement
+        )
         do {
             try record(outcome, for: entry)
             if outcome.action != .skipped {
@@ -449,8 +461,11 @@ final class PluginsManager {
 
     private func unsafeRemove(pluginID: String) throws {
         try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
-        guard let record = pluginStore.record(forID: pluginID) else {
+        guard var record = pluginStore.record(forID: pluginID) else {
             throw PluginsManagerError.unknownPlugin(pluginID)
+        }
+        if let local = try undoLocalReplacement(of: record) {
+            record = local
         }
         if record.isLocal {
             try installer.uninstall(pluginID: pluginID)
@@ -529,24 +544,6 @@ final class PluginsManager {
         return try await task.value
     }
 
-    // MARK: - Manifest DTOs (for IPC)
-
-    /// Snapshot suitable for the `pluginsList` IPC response.
-    func manifestEntryDTOs() -> [PluginManifestEntryDTO] {
-        let manifest = manifestStore.currentManifest
-        let lock = manifestStore.currentLock
-        return manifest.plugins.map { entry in
-            let lockEntry = lock.entry(forSource: entry.source)
-            return PluginManifestEntryDTO(
-                source: entry.source,
-                declaredVersion: entry.version,
-                resolvedVersion: lockEntry?.resolvedVersion,
-                zipSHA256: lockEntry?.zipSHA256,
-                pluginID: lockEntry?.pluginID
-            )
-        }
-    }
-
     // MARK: - Private
 
     /// Outcome of applying a single manifest entry during sync.
@@ -561,7 +558,8 @@ final class PluginsManager {
     private func applyEntry(
         _ entry: PluginsManifestEntry,
         lock: PluginsLock,
-        frozen: Bool
+        frozen: Bool,
+        replacingLocal: LocalPluginReplacement? = nil
     ) async throws -> EntryOutcome {
         guard let repository = entry.parseGitHubSource() else {
             throw PluginsManifestError.invalidSource(entry.source)
@@ -600,7 +598,8 @@ final class PluginsManager {
             confirm: { [self] candidate in
                 try await checkBeforeInstall(candidate, lockEntry: existingLock)
             },
-            lock: PluginLockContext(store: manifestStore, source: entry.source, previousEntry: existingLock)
+            lock: PluginLockContext(store: manifestStore, source: entry.source, previousEntry: existingLock),
+            replacingLocal: replacingLocal
         )
 
         // The entry the installer recorded as the intended new state, so undoing it can tell it
@@ -761,6 +760,26 @@ final class PluginsManager {
     }
 }
 
+// MARK: - Manifest DTOs (for IPC)
+
+extension PluginsManager {
+    /// Snapshot suitable for the `pluginsList` IPC response.
+    func manifestEntryDTOs() -> [PluginManifestEntryDTO] {
+        let manifest = manifestStore.currentManifest
+        let lock = manifestStore.currentLock
+        return manifest.plugins.map { entry in
+            let lockEntry = lock.entry(forSource: entry.source)
+            return PluginManifestEntryDTO(
+                source: entry.source,
+                declaredVersion: entry.version,
+                resolvedVersion: lockEntry?.resolvedVersion,
+                zipSHA256: lockEntry?.zipSHA256,
+                pluginID: lockEntry?.pluginID
+            )
+        }
+    }
+}
+
 // MARK: - Install checks
 
 extension PluginsManager {
@@ -769,10 +788,16 @@ extension PluginsManager {
     /// The dialog can stay open for a long time, so the files are checked again after it.
     func checkBeforeInstall(_ candidate: InstallCandidate, lockEntry: PluginsLockEntry?) async throws {
         try Self.verifyLockedZip(version: candidate.version, zipSHA256: candidate.zipSHA256, against: lockEntry)
-        let installedVersion = pluginStore.record(forID: candidate.pluginID).flatMap { $0.isLocal ? nil : $0.version }
-        if PluginInstallConfirmation.isRequired(for: candidate, lockEntry: lockEntry, installedVersion: installedVersion) {
+        let installed = pluginStore.record(forID: candidate.pluginID)
+        // The installer refuses to replace a local plugin before this runs, unless the user asked
+        // for it. The local copy cannot be downloaded again, so that always asks.
+        let replacedLocal = installed?.isLocal == true ? installed : nil
+        if replacedLocal != nil || PluginInstallConfirmation.isRequired(
+            for: candidate, lockEntry: lockEntry, installedVersion: installed?.version
+        ) {
             let request = PluginInstallConfirmation(
-                candidate: candidate, lockEntry: lockEntry, installedVersion: installedVersion
+                candidate: candidate, lockEntry: lockEntry, installedVersion: installed?.version,
+                replacedLocalBundle: replacedLocal.map { "\($0.bundleName).statusplugin" }
             )
             guard await confirmer.confirm(request) else {
                 logger.info("User declined installing \(candidate.pluginID) \(candidate.version)")
@@ -863,6 +888,10 @@ extension PluginsManager {
             }
             try manifestStore.ensureUnchanged()
             do {
+                // The local plugin a pending update replaced is not a sync's to remove.
+                guard try undoLocalReplacement(of: record) == nil else {
+                    continue
+                }
                 try installer.uninstall(pluginID: record.id)
                 DylibPluginLoader.shared.markForRemoval(pluginID: record.id, from: WidgetRegistry.shared)
                 result.uninstalled.append(record.id)
@@ -872,6 +901,20 @@ extension PluginsManager {
             }
         }
         return postponeRemovals ? lock.plugins.filter { !declaredSources.contains($0.sourceKey) } : []
+    }
+
+    /// When `record` replaced a local plugin and has not loaded yet (it is turned off), its backup is
+    /// the only copy of the local plugin. Removing `record` would delete that too, so put the local
+    /// plugin back first. Returns its record, or nil when there is nothing to undo.
+    private func undoLocalReplacement(of record: InstalledPluginRecord) throws -> InstalledPluginRecord? {
+        let bundleURL = installer.bundleURL(forBundleName: record.bundleName)
+        guard PluginUpdateBackups.shared.replacesLocalPlugin(at: bundleURL) else {
+            return nil
+        }
+        if case let .failed(_, error) = PluginUpdateBackups.shared.rollBack(bundleURL) {
+            throw error
+        }
+        return pluginStore.record(forID: record.id)
     }
 
     /// The new versions are recorded in the registry and plugins-lock.yml (and plugins.yml for an

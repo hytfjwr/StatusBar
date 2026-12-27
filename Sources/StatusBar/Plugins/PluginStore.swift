@@ -43,7 +43,8 @@ struct InstalledPluginRecord: Codable {
         version: String? = nil,
         githubURL: String?? = nil,
         installedAt: Date? = nil,
-        enabled: Bool? = nil
+        enabled: Bool? = nil,
+        isLocal: Bool? = nil
     ) -> Self {
         Self(
             id: id,
@@ -53,7 +54,7 @@ struct InstalledPluginRecord: Codable {
             bundleName: bundleName,
             installedAt: installedAt ?? self.installedAt,
             enabled: enabled ?? self.enabled,
-            isLocal: isLocal
+            isLocal: isLocal ?? self.isLocal
         )
     }
 

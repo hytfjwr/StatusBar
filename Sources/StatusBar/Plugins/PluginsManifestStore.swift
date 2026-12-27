@@ -429,6 +429,33 @@ final class PluginsManifestStore {
         return true
     }
 
+    /// Put a plugins.yml entry back to `previous` (removing it when nil) when the replacement of a
+    /// local plugin is undone, reading the file from disk now and leaving its other entries as they
+    /// are. Only the entry the replacement wrote is touched: one edited or removed since is the user's.
+    func restoreManifestEntry(to previous: PluginsManifestEntry?, ifCurrentIs written: PluginsManifestEntry) throws {
+        try ensureReadable()
+        let onDisk = try loadManifestFromDisk()
+        var manifest = onDisk.manifest
+        guard previous != written, let index = manifest.plugins.firstIndex(of: written) else {
+            return
+        }
+        if let previous {
+            manifest.plugins[index] = previous
+        } else {
+            manifest.plugins.remove(at: index)
+        }
+        let revision = try write(YAMLEncoder().encode(manifest), to: manifestURL)
+        currentManifest = manifest
+        manifestDeclared = true
+        // An edit the watcher or the running mutation has not noticed yet must still be noticed.
+        if lastKnownManifestRevision == onDisk.revision {
+            lastKnownManifestRevision = revision
+        }
+        if let baseline = mutationBaseline, baseline.manifest == onDisk.revision {
+            mutationBaseline?.manifest = revision
+        }
+    }
+
     /// Persist a lock file and update `currentLock` on success.
     func saveLock(_ lock: PluginsLock) throws {
         try ensureReadable()
