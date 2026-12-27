@@ -42,7 +42,6 @@ jobs:
     needs: test
     runs-on: macos-26
     permissions:
-      actions: write
       contents: write
       pull-requests: write
     steps:
@@ -129,6 +128,9 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: git push origin "release/$TAG"
 
+      # A PR opened with GITHUB_TOKEN gets its pull_request CI run held for approval. A run
+      # dispatched on the branch would not satisfy the required checks, so the PR body tells
+      # the maintainer how to start the held one.
       - name: Create version bump PR
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,15 +138,17 @@ jobs:
         run: |
           gh pr create \
             --title "chore: release ${TAG}" \
-            --body "Update Info.plist and CHANGELOG for ${TAG}." \
+            --body "$(cat <<EOF
+          Update Info.plist and CHANGELOG for ${TAG}.
+
+          ## Before merging
+
+          CI on this PR waits for approval because the PR was opened with GITHUB_TOKEN. Start it in one of these ways:
+
+          - Select **Approve workflows to run** in the merge box.
+          - Run \`gh run list --workflow ci.yml --branch release/${TAG} --event pull_request\` to get the run ID, then \`gh run rerun <run ID>\`.
+          EOF
+          )" \
             --head "release/${TAG}" \
             --base main \
             --reviewer hytfjwr
-
-      # The PR above is opened with GITHUB_TOKEN, which does not trigger pull_request
-      # runs, so dispatch CI on the release branch to give the PR its checks.
-      - name: Run CI on the release branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: gh workflow run ci.yml --ref "release/$TAG"
