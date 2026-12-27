@@ -1,3 +1,4 @@
+import AppKit
 @testable import StatusBar
 import StatusBarKit
 import Testing
@@ -76,5 +77,22 @@ struct ToastManagerTests {
         manager.post(ToastRequest(title: "A", duration: 0))
         manager.dismiss(id: "non-existent")
         #expect(manager.toasts.count == 1)
+    }
+
+    @Test("While the display sleeps, the panel opens and closes without an animation that cannot finish")
+    func panelSkipsAnimationsWhileDisplaySleeps() {
+        Theme.configure(provider: PreferencesModel.shared)
+        let panel = ToastTrayPanel()
+        panel.setContent(ToastTrayView())
+
+        panel.show(displayAsleep: true)
+        #expect(panel.isVisible)
+        #expect(panel.animationBehavior == .none)
+
+        // Opened while the display was on, closed after it went to sleep
+        panel.show(displayAsleep: false)
+        panel.close(displayAsleep: true)
+        #expect(!panel.isVisible)
+        #expect(panel.animationBehavior == .none)
     }
 }
