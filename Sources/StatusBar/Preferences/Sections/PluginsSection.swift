@@ -150,8 +150,8 @@ struct PluginsSection: View {
                 developmentSection
             }
 
-            // Restart prompt
-            if needsRestart {
+            // Restart prompt. The loader remembers waiting versions after this view is gone.
+            if needsRestart || !DylibPluginLoader.shared.restartPendingIDs.isEmpty {
                 restartPrompt
             }
 
@@ -364,7 +364,10 @@ extension PluginsSection {
                     return
                 }
                 let activation = await manager.activate(record)
-                if let problem = failureMessage(activation, record: record) {
+                if let message = activation.restartMessage(name: record.name, newVersion: record.version) {
+                    needsRestart = true
+                    installSuccess = message
+                } else if let problem = failureMessage(activation, record: record) {
                     installError = "Update failed: \(problem)"
                 } else if case .disabled = activation {
                     installSuccess = "\(record.name) updated to v\(record.version). It is turned off, so it was not loaded."
@@ -401,9 +404,12 @@ extension PluginsSection {
                     isInstalling = false
                     return
                 }
-                // Load it now; an older version that is running is reloaded, not loaded twice.
+                // Load it now; when an older version's code is in the process, it loads after a restart.
                 let activation = await manager.activate(record)
-                if let problem = failureMessage(activation, record: record) {
+                if let message = activation.restartMessage(name: record.name, newVersion: record.version) {
+                    needsRestart = true
+                    installSuccess = message
+                } else if let problem = failureMessage(activation, record: record) {
                     installError = problem
                 } else if case .disabled = activation {
                     installSuccess = "\(record.name) v\(record.version) installed. It is turned off, so it was not loaded."
@@ -429,13 +435,17 @@ extension PluginsSection {
             do {
                 var result = try await manager.sync(frozen: false)
 
-                // Hot-load any newly installed plugins so the bar updates without restart. One
-                // that does not end up running counts as failed, not as installed or updated.
+                // Load newly installed plugins so the bar shows them without a restart. One that
+                // fails to load counts as failed, not as installed or updated; one that waits for
+                // a restart still counts.
                 for pluginID in result.installed + result.updated {
                     guard let record = store.record(forID: pluginID) else {
                         continue
                     }
-                    if let problem = await failureMessage(manager.activate(record), record: record) {
+                    let activation = await manager.activate(record)
+                    if case .restartRequired = activation {
+                        needsRestart = true
+                    } else if let problem = failureMessage(activation, record: record) {
                         result.recordActivationFailure(pluginID: pluginID, message: problem)
                     }
                 }
@@ -480,6 +490,10 @@ extension PluginsSection {
             }
             if let activation, let problem = failureMessage(activation, record: plugin) {
                 installError = problem
+                return
+            }
+            if case .restartRequired = activation {
+                needsRestart = true
                 return
             }
             let allWidgets = registry.leftWidgets + registry.centerWidgets + registry.rightWidgets
