@@ -77,6 +77,32 @@ final class ToastTrayPanel: NSPanel {
         GlassEffect.applyTint(to: glassView)
     }
 
+    // MARK: - Show / Close
+
+    // Window animations do not run while the display sleeps. AppKit's own opening animation then blocks
+    // a thread, and an unfinished fade or closing animation keeps the window, until the display wakes.
+    // Nobody can see the panel at that point, so it opens and closes without animating.
+
+    func show(displayAsleep: Bool) {
+        animationBehavior = displayAsleep ? .none : .default
+        orderFront(nil)
+    }
+
+    func close(displayAsleep: Bool) {
+        guard !displayAsleep else {
+            animationBehavior = .none
+            orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.25
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animator().alphaValue = 0
+        } completionHandler: {
+            self.orderOut(nil)
+        }
+    }
+
     // MARK: - Glass Backdrop Keep-Alive
 
     /// Without a running animation the window server treats this non-key panel

@@ -1,6 +1,8 @@
 import AppKit
 import StatusBarKit
 
+// MARK: - ToastManager
+
 @MainActor
 @Observable
 final class ToastManager {
@@ -132,7 +134,7 @@ final class ToastManager {
     }
 
     private func showPanel() {
-        guard panel == nil, anchorScreen != nil else {
+        guard panel == nil, let anchorScreen else {
             return
         }
         let trayPanel = ToastTrayPanel()
@@ -140,7 +142,7 @@ final class ToastManager {
         panel = trayPanel
         repositionPanel()
 
-        trayPanel.orderFront(nil)
+        trayPanel.show(displayAsleep: anchorScreen.isDisplayAsleep)
     }
 
     private func hidePanel() {
@@ -153,13 +155,7 @@ final class ToastManager {
         // Stash the panel and clear self.panel immediately so subsequent post() calls can
         // spawn a fresh panel.
         self.panel = nil
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.25
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        } completionHandler: {
-            panel.orderOut(nil)
-        }
+        panel.close(displayAsleep: anchorScreen?.isDisplayAsleep ?? false)
     }
 
     private func repositionPanel() {
@@ -167,5 +163,14 @@ final class ToastManager {
             return
         }
         panel.reposition(anchoredBelow: barWindow.frame, on: screen)
+    }
+}
+
+private extension NSScreen {
+    var isDisplayAsleep: Bool {
+        guard let id = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            return false
+        }
+        return CGDisplayIsAsleep(id) != 0
     }
 }
