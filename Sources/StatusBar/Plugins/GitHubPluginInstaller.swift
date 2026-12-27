@@ -172,6 +172,8 @@ final class GitHubPluginInstaller {
     private let store: PluginStore
     private let client: any PluginHTTPClient
     let limits: PluginInstallLimits
+    /// Moves a file or folder to the Trash. Tests pass their own, so they never fill the user's Trash.
+    private let moveToTrash: (URL) throws -> Void
 
     private init() {
         pluginsDirectory = FileManager.default.homeDirectoryForCurrentUser
@@ -179,19 +181,27 @@ final class GitHubPluginInstaller {
         store = .shared
         client = URLSessionPluginHTTPClient()
         limits = .standard
+        moveToTrash = Self.moveToUserTrash
     }
 
-    /// Testable initializer with a custom plugins directory, plugin store, network stand-in and limits.
+    /// Testable initializer with a custom plugins directory, plugin store, network stand-in, limits
+    /// and Trash.
     init(
         pluginsDirectory: URL,
         store: PluginStore,
         client: any PluginHTTPClient = URLSessionPluginHTTPClient(),
-        limits: PluginInstallLimits = .standard
+        limits: PluginInstallLimits = .standard,
+        moveToTrash: @escaping (URL) throws -> Void = GitHubPluginInstaller.moveToUserTrash
     ) {
         self.pluginsDirectory = pluginsDirectory
         self.store = store
         self.client = client
         self.limits = limits
+        self.moveToTrash = moveToTrash
+    }
+
+    nonisolated static func moveToUserTrash(_ url: URL) throws {
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }
 
     /// Trusted download hosts for SSRF prevention. Checked for the first URL and for every
@@ -493,7 +503,8 @@ final class GitHubPluginInstaller {
 
     // MARK: - Uninstall
 
-    /// Remove a plugin by ID.
+    /// Remove a plugin by ID. A local plugin cannot be downloaded again, so its bundle goes to the
+    /// Trash instead of being deleted; when that fails, nothing changes.
     func uninstall(pluginID: String) throws {
         guard let record = store.record(forID: pluginID) else {
             logger.warning("Uninstall requested for unknown plugin ID: \(pluginID)")
@@ -502,14 +513,24 @@ final class GitHubPluginInstaller {
 
         logger.info("Uninstalling plugin \(record.name) (\(pluginID))")
 
-        let bundleURL = pluginsDirectory.appendingPathComponent("\(record.bundleName).statusplugin")
-        if FileManager.default.fileExists(atPath: bundleURL.path) {
-            try FileManager.default.removeItem(at: bundleURL)
+        let bundleURL = bundleURL(forBundleName: record.bundleName)
+        if hasBundle(record) {
+            if record.isLocal {
+                try moveToTrash(bundleURL)
+            } else {
+                try FileManager.default.removeItem(at: bundleURL)
+            }
         }
         PluginUpdateBackups.shared.discard(bundleURL)
 
         try store.remove(id: pluginID)
         logger.info("Uninstalled plugin \(record.name)")
+    }
+
+    /// Whether something is at the record's bundle path (a link there is not followed).
+    func hasBundle(_ record: InstalledPluginRecord) -> Bool {
+        let path = bundleURL(forBundleName: record.bundleName).path
+        return (try? FileManager.default.attributesOfItem(atPath: path)) != nil
     }
 
     // MARK: - Update Check

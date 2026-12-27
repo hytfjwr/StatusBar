@@ -413,9 +413,12 @@ final class PluginsManager {
         try checkManifestDeclared()
         try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         let target = PluginsManifestEntry.sourceKey(source)
-        if let record = pluginStore.plugins.first(where: {
+        let matches = pluginStore.plugins.filter {
             PluginsManifestEntry.source(fromGitHubURL: $0.githubURL).map(PluginsManifestEntry.sourceKey) == target
-        }) {
+        }
+        // A local plugin's source is only the homepage its manifest names, so the plugin installed
+        // from the repository comes first.
+        if let record = matches.first(where: { !$0.isLocal }) ?? matches.first {
             try unsafeRemove(pluginID: record.id)
             return
         }
@@ -435,7 +438,8 @@ final class PluginsManager {
 
     /// Remove a plugin: delete the bundle from disk, then drop the entry from manifest + lock + registry.
     /// Bundle removal runs first so a permission error leaves the runtime state recoverable.
-    /// Local plugins (`isLocal == true`) cannot be removed via this path — they are not managed by plugins.yml.
+    /// Local plugins (`isLocal == true`) are not managed by plugins.yml: their bundle goes to the Trash,
+    /// their registry record is dropped, and plugins.yml and plugins-lock.yml are left as they are.
     /// `async` so it can wait for an in-flight `add()` to finish before mutating the manifest.
     func remove(pluginID: String) async throws {
         try await serializeMutation { [self] in
@@ -445,14 +449,16 @@ final class PluginsManager {
 
     private func unsafeRemove(pluginID: String) throws {
         try PluginUpdateBackups.shared.checkMutationsAllowed(in: installer.pluginsDirectory)
-        try checkManifestDeclared()
-        try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         guard let record = pluginStore.record(forID: pluginID) else {
             throw PluginsManagerError.unknownPlugin(pluginID)
         }
         if record.isLocal {
-            throw PluginsManagerError.localPluginNotManaged(pluginID)
+            try installer.uninstall(pluginID: pluginID)
+            DylibPluginLoader.shared.markForRemoval(pluginID: pluginID, from: WidgetRegistry.shared)
+            return
         }
+        try checkManifestDeclared()
+        try Self.checkSources(manifest: manifestStore.currentManifest, lock: manifestStore.currentLock)
         guard let source = PluginsManifestEntry.source(fromGitHubURL: record.githubURL) else {
             throw PluginsManagerError.unknownPlugin(pluginID)
         }
@@ -902,7 +908,6 @@ extension PluginsManager {
 enum PluginsManagerError: Error, LocalizedError {
     case unknownPlugin(String)
     case unknownSource(String)
-    case localPluginNotManaged(String)
     case frozenMissingLockEntry(String)
     case frozenIncompleteLockEntry(String)
     case lockedZipChanged(version: String, expected: String, actual: String)
@@ -916,8 +921,6 @@ enum PluginsManagerError: Error, LocalizedError {
             "Unknown plugin: \(id)"
         case let .unknownSource(source):
             "No installed plugin matches source \(source)"
-        case let .localPluginNotManaged(id):
-            "Local plugin \(id) is not managed by plugins.yml"
         case let .frozenMissingLockEntry(source):
             "frozen sync: no lockfile entry for \(source) — run a regular sync first"
         case let .frozenIncompleteLockEntry(source):

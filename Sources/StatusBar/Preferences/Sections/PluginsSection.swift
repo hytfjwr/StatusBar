@@ -193,7 +193,7 @@ struct PluginsSection: View {
             .controlSize(.small)
 
             Button(role: .destructive) {
-                uninstallPlugin(id: plugin.id)
+                uninstallPlugin(plugin)
             } label: {
                 Image(systemName: "trash")
             }
@@ -511,15 +511,33 @@ extension PluginsSection {
         }
     }
 
-    private func uninstallPlugin(id: String) {
+    private func uninstallPlugin(_ plugin: InstalledPluginRecord) {
+        // Nothing to lose when the folder is already gone: only the registry record is dropped.
+        if plugin.isLocal, manager.installer.hasBundle(plugin), !confirmMoveToTrash(plugin) {
+            return
+        }
         Task {
             do {
-                try await manager.remove(pluginID: id)
+                try await manager.remove(pluginID: plugin.id)
                 needsRestart = true
             } catch {
                 installError = "Failed to uninstall: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Ask before a local plugin goes to the Trash. Cancel is the default button.
+    private func confirmMoveToTrash(_ plugin: InstalledPluginRecord) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move local plugin \(plugin.name) to the Trash?"
+        alert.informativeText = "plugins/\(plugin.bundleName).statusplugin is a local copy, so StatusBar cannot"
+            + " download it again. You can put it back from the Trash."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let approve = alert.addButton(withTitle: "Move to Trash")
+        approve.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     // MARK: - Dev Mode
