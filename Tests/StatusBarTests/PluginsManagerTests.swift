@@ -199,6 +199,8 @@ struct PluginsManagerTests {
         #expect(b.resolvedVersion == nil)
         #expect(b.zipSHA256 == nil)
         #expect(b.pluginID == nil)
+        // Neither is installed, so nothing waits for a restart.
+        #expect(dtos.map(\.restartRequired) == [false, false])
     }
 
     // MARK: - Unreadable plugins.yml

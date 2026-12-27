@@ -54,7 +54,7 @@ struct PluginsInstallCommandHandler: CommandHandling {
                 logger.warning("\(record.id) did not load after the install: \(message)")
                 throw IPCError.internalError(message)
             }
-            // The install succeeded, and the reply has no field to say it is not running yet.
+            // The install succeeded. sbar prints this too, from `restartRequired` in the reply.
             if let message = activation.restartMessage(name: record.name, newVersion: record.version) {
                 postToast(ToastRequest(
                     title: "Restart StatusBar",
@@ -72,7 +72,9 @@ struct PluginsInstallCommandHandler: CommandHandling {
             version: record.version,
             bundleName: record.bundleName,
             source: source,
-            installedAt: record.installedAt
+            installedAt: record.installedAt,
+            // Also asked when the install was skipped: that version may still wait for a restart.
+            restartRequired: manager.isWaitingForRestart(pluginID: record.id)
         ))
     }
 }
