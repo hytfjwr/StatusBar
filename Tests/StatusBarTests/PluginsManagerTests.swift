@@ -399,18 +399,6 @@ struct PluginsManagerTests {
         }
     }
 
-    @Test("remove rejects local plugins")
-    func removeLocalRejected() async throws {
-        let env = makeTempEnv()
-        defer { env.cleanup() }
-        let manager = env.manager
-        let store = env.store
-        try store.add(makeRecord(id: "com.local", githubURL: nil, isLocal: true))
-        await #expect(throws: PluginsManagerError.self) {
-            try await manager.remove(pluginID: "com.local")
-        }
-    }
-
     @Test("remove(source:) throws unknownSource when nothing matches")
     func removeBySourceUnknown() async {
         let env = makeTempEnv()

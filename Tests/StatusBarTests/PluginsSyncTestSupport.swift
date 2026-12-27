@@ -29,7 +29,12 @@ struct PluginsSyncEnv {
         )
         let store = PluginStore(registryURL: pluginsDirectory.appendingPathComponent("registry.json"))
         let client = FakePluginHTTPClient()
-        let installer = GitHubPluginInstaller(pluginsDirectory: pluginsDirectory, store: store, client: client)
+        let trash = temp.url.appendingPathComponent("trash")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let installer = GitHubPluginInstaller(
+            pluginsDirectory: pluginsDirectory, store: store, client: client,
+            moveToTrash: { try FileManager.default.moveItem(at: $0, to: trash.appendingPathComponent($0.lastPathComponent)) }
+        )
         let confirmer = FakeConfirmer(answer: confirm)
         let manager = PluginsManager(
             manifestStore: manifestStore, pluginStore: store, installer: installer, confirmer: confirmer
@@ -46,6 +51,11 @@ struct PluginsSyncEnv {
 
     var lockURL: URL {
         manifestStore.lockURL
+    }
+
+    /// Names of what was moved to the (temporary) Trash.
+    func trashed() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("trash").path).sorted()
     }
 
     /// Write plugins.yml and plugins-lock.yml as a user would, then load them as at startup.
